@@ -162,8 +162,15 @@ class Clipboard:
         return data()
 
 
-def set_clipboard_string(x: str | bytes) -> None:
-    get_boss().clipboard.set_text(x)
+def set_clipboard_string(x: str | bytes, window: WindowType | None = None) -> None:
+    # window: the terminal the text was copied out of. A Cove agent termling's
+    # copy also gets the writemacs provenance marker (cove_provenance.py).
+    from .cove_provenance import MARKER_TYPE, marker_for
+    b = x.encode('utf-8') if isinstance(x, str) else x
+    if (marker := marker_for(window, b)) is not None:
+        get_boss().clipboard.set_mime({'text/plain': b, MARKER_TYPE: marker})
+    else:
+        get_boss().clipboard.set_text(b)
 
 
 def get_clipboard_string() -> str:
@@ -264,7 +271,9 @@ class WriteRequest:
         max_size: int = -1,
         human_name: str = '',
         password: str = '',
+        window_id: int = 0,
     ) -> None:
+        self.window_id = window_id  # the terminal that wrote it, for the provenance marker
         self.decoder = StreamingBase64Decoder()
         self.human_name = human_name
         self.password = password
@@ -302,7 +311,15 @@ class WriteRequest:
                 pos = self.mime_map.get(src)
                 if pos is not None:
                     self.mime_map[alias] = pos
-            x = {mime: self.tempfile.create_chunker(pos.start, pos.size) for mime, pos in self.mime_map.items()}
+            x: dict[str, DataType] = {mime: self.tempfile.create_chunker(pos.start, pos.size) for mime, pos in self.mime_map.items()}
+            # An agent in a Cove termling copying (Claude Code's own selection
+            # arrives as OSC 52): mark the text as its, as for kitty's copies.
+            # A program never gets to write the marker itself.
+            from .cove_provenance import MARKER_TYPE, marker_for
+            x.pop(MARKER_TYPE, None)
+            if not self.is_primary_selection and (pos := self.mime_map.get('text/plain')) is not None:
+                if (marker := marker_for(get_boss().window_id_map.get(self.window_id), self.tempfile.read(pos.start, pos.size))) is not None:
+                    x[MARKER_TYPE] = marker
             cp.set_mime(x)
 
     def add_base64_data(self, data: str | bytes | memoryview, mime: str = 'text/plain') -> None:
@@ -402,6 +419,7 @@ class ClipboardRequestManager:
                 id=sanitize_id(m.get('id', '')),
                 human_name=m.get('name', ''),
                 password=m.get('pw', ''),
+                window_id=self.window_id,
             )
             self.handle_write_request(self.in_flight_write_request)
         elif typ == 'walias':
@@ -461,7 +479,7 @@ class ClipboardRequestManager:
             for d in destinations:
                 wr = self.osc52_in_flight_write_requests.get(d)
                 if wr is None:
-                    wr = self.osc52_in_flight_write_requests[d] = WriteRequest(d is ClipboardType.primary_selection)
+                    wr = self.osc52_in_flight_write_requests[d] = WriteRequest(d is ClipboardType.primary_selection, window_id=self.window_id)
                 wr.add_base64_data(data)
                 if is_partial:
                     return

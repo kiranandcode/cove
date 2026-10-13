@@ -2534,7 +2534,7 @@ class Window:
     def copy_last_command_output(self) -> None:
         text = self.cmd_output(CommandOutput.last_non_empty, as_ansi=False, add_wrap_markers=False)
         if text:
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
 
     @ac('cp', 'Paste the specified text into the current window. ANSI C escapes are decoded.')
     def paste(self, text: str) -> None:
@@ -2544,13 +2544,13 @@ class Window:
     def copy_to_clipboard(self) -> None:
         text = self.text_for_selection()
         if text:
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
 
     @ac('cp', 'Copy the selected text from the active window to the clipboard with ANSI formatting codes')
     def copy_ansi_to_clipboard(self) -> None:
         text = self.text_for_selection(as_ansi=True)
         if text:
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
 
     def encoded_key(self, key_event: KeyEvent) -> bytes:
         return encode_key_for_tty(
@@ -2568,7 +2568,7 @@ class Window:
     def copy_or_interrupt(self) -> None:
         text = self.text_for_selection()
         if text:
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
         else:
             self.scroll_end()
             self.write_to_child(self.encoded_key(KeyEvent(key=ord('c'), mods=GLFW_MOD_CONTROL)))
@@ -2580,7 +2580,7 @@ class Window:
     def copy_or_noop(self) -> bool:
         text = self.text_for_selection()
         if text:
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
             return False
         return True
 
@@ -2595,7 +2595,7 @@ class Window:
     )
     def copy_selection_or_last_command_output(self) -> None:
         if text := self.text_for_selection() or self.cmd_output(CommandOutput.last_non_empty, as_ansi=False, add_wrap_markers=False):
-            set_clipboard_string(text)
+            set_clipboard_string(text, self)
 
     @ac('cp', 'Pass the selected text from the active window to the specified program')
     def pass_selection_to_program(self, *args: str) -> None:

@@ -45,6 +45,9 @@
 static NSString *
 mime_to_uti(const char *mime) {
     if (strcmp(mime, "text/plain") == 0) return NSPasteboardTypeString;
+    // Not a MIME type but a reverse-DNS UTI (e.g. org.writemacs.provenance, the
+    // Cove's provenance marker): put it on the pasteboard under its own name.
+    if (!strchr(mime, '/') && strchr(mime, '.') && mime[0] != '.') return @(mime);
     UTType *t = [UTType typeWithMIMEType:@(mime)]; // auto-released
     if (t != nil && !t.dynamic) return t.identifier;
     size_t sz = strlen(mime);

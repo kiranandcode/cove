@@ -2951,7 +2951,7 @@ class Boss:
         if w is not None and not w.destroyed:
             text = w.text_for_selection()
             if text:
-                set_clipboard_string(text)
+                set_clipboard_string(text, w)
                 set_primary_selection(text)
 
     def get_active_selection(self) -> str | None:
@@ -2990,7 +2990,7 @@ class Boss:
             text = w.text_for_selection()
             if text:
                 if buffer_name == 'clipboard':
-                    set_clipboard_string(text)
+                    set_clipboard_string(text, w)
                     self.handle_clipboard_loss('clipboard', w.id)
                 elif buffer_name == 'primary':
                     set_primary_selection(text)
@@ -3219,7 +3219,7 @@ class Boss:
             env, stdin = self.process_stdin_source(stdin=source, window=window)
             if stdin:
                 if dest == 'clipboard':
-                    set_clipboard_string(stdin)
+                    set_clipboard_string(stdin, window)
                     self.handle_clipboard_loss('clipboard')
                 else:
                     set_primary_selection(stdin)
