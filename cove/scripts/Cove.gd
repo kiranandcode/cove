@@ -116,8 +116,7 @@ var _ls_gen := 0              # bumped by the ls thread with each fresh _ls_data
 var _ls_seen := -1            # the _ls_gen _ls_copy was taken at
 var _ls_copy := {}            # main thread's copy of _ls_data
 var _agent_accum := 0.0       # time since the last full _apply_agent_info
-var _rc_task := -1            # WorkerThreadPool task listing DIR (see _reconcile_async)
-var _rc_ids := []             # its result
+var _rc_thread: Thread       # short-lived thread listing DIR (see _reconcile_async)
 var _state_task := -1         # WorkerThreadPool task writing state.json
 var _bg_pids := {}            # agent pids we put in Darwin background (see _apply_bg_policy)
 var _bg_focus_seen := -2      # _focused_id the policy last ran for
@@ -167,6 +166,7 @@ var _rename_id := -1
 var _search_panel: PanelContainer
 var _search_edit: LineEdit
 var _search_list: VBoxContainer
+var _search_scroll: ScrollContainer   # holds _search_list; scrolls once it outgrows the screen
 var _search_hint: Label
 var _search_open := false
 var _search_rows := []        # [{id, why, source}] currently displayed, best-first
@@ -356,9 +356,11 @@ func _exit_tree() -> void:
 	_ls_run = false
 	if _ls_thread and _ls_thread.is_started():
 		_ls_thread.wait_to_finish()
-	for task in [_rc_task, _state_task]:
-		if task != -1:
-			WorkerThreadPool.wait_for_task_completion(task)
+	if _rc_thread and _rc_thread.is_started():
+		_rc_thread.wait_to_finish()
+		_rc_thread = null
+	if _state_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_state_task)
 	_write_durable()   # capture the latest names/positions before we go
 	if _bd_save_in >= 0.0:
 		_bd_save_now()   # the board saves on a debounce; flush a pending save
@@ -552,20 +554,25 @@ func _reconcile_with(ids: Array) -> void:
 			_remove_group(id)
 
 
-# The periodic rescan lists DIR on a worker; _reconcile_poll applies the result
-# on the main thread the frame it's ready.
+# Godot 4.6.2's macOS DirAccess leaves autoreleased Cocoa objects on persistent
+# pool threads (~20 KB per scan). A short-lived thread releases them on exit.
+# _reconcile_poll applies its result on the main thread the frame it's ready.
 func _reconcile_async() -> void:
-	if _rc_task != -1:
+	if _rc_thread != null:
 		return
-	_rc_task = WorkerThreadPool.add_task(func(): _rc_ids = _term_ids_on_disk())
+	_rc_thread = Thread.new()
+	var err := _rc_thread.start(_term_ids_on_disk)
+	if err != OK:
+		_rc_thread = null
+		push_error("Could not start Cove directory scan: %s" % error_string(err))
 
 
 func _reconcile_poll() -> void:
-	if _rc_task == -1 or not WorkerThreadPool.is_task_completed(_rc_task):
+	if _rc_thread == null or _rc_thread.is_alive():
 		return
-	WorkerThreadPool.wait_for_task_completion(_rc_task)
-	_rc_task = -1
-	_reconcile_with(_rc_ids)
+	var ids: Array = _rc_thread.wait_to_finish()
+	_rc_thread = null
+	_reconcile_with(ids)
 	_apply_spawn_places()   # a new termling gets its spot the frame it appears
 
 
@@ -3760,9 +3767,13 @@ func _build_search_dialog() -> void:
 	_search_edit.text_changed.connect(_on_search_text)
 	vb.add_child(_search_edit)
 
+	_search_scroll = ScrollContainer.new()
+	_search_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	vb.add_child(_search_scroll)
 	_search_list = VBoxContainer.new()
+	_search_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_search_list.add_theme_constant_override("separation", 3)
-	vb.add_child(_search_list)
+	_search_scroll.add_child(_search_list)
 
 	_search_hint = Label.new()
 	_search_hint.text = SEARCH_HINT
@@ -3809,7 +3820,7 @@ func _search_cards() -> Array:
 		var note = note_by_id.get(id, {})
 		cards.append({
 			"id": id,
-			"name": g.terminal.custom_name,
+			"name": _term_label(id),   # what the list shows, so "termling 4" finds it
 			"agent": str(info.get("agent", "shell")),
 			"title": str(info.get("title", "")),
 			"project": str(note.get("project", "")),
@@ -3836,13 +3847,21 @@ func _on_search_text(text: String) -> void:
 	_search_awaiting = ""   # typing supersedes any pending semantic reply
 	_clear_preview()        # a fresh query stops previewing (camera stays put)
 	_search_hint.text = SEARCH_HINT
-	if _is_quick_query(text):
-		_render_quick(text)
-		return
 	var q := text.strip_edges().to_lower()
 	var words := q.split(" ", false)
 	var scored := []
+	var quick := _is_quick_query(text)
+	if quick:
+		# "new …" offers a fresh termling first, but a termling whose name holds
+		# the whole query ("new" -> newton) stays one ↓ away.
+		_search_hint.text = QUICK_HINT
+		var rest := text.strip_edges().trim_prefix("+").trim_prefix("new").trim_prefix("spawn").strip_edges()
+		scored.append({"id": -1, "quick": true, "why": rest, "score": INF})
 	for c in _search_cards():
+		if quick:
+			if q != "" and str(c.name).to_lower().contains(q):
+				scored.append({"id": c.id, "why": _search_why(c), "score": 1.0})
+			continue
 		var hay := (str(c.name) + " " + str(c.agent) + " " + str(c.title) + " "
 			+ str(c.project) + " " + str(c.last_event) + " " + str(c.cwd)).to_lower()
 		var score := 0.0
@@ -3877,20 +3896,42 @@ func _render_search(rows: Array) -> void:
 		empty.add_theme_font_size_override("font_size", 12)
 		empty.add_theme_color_override("font_color", Color(0.6, 0.62, 0.66))
 		_search_list.add_child(empty)
+		_fit_search_scroll(null)
 		return
 	var i := 0
+	var sel_btn: Button = null
 	for r in rows:
 		var b := Button.new()
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		b.focus_mode = Control.FOCUS_NONE   # keep keyboard focus in the LineEdit
 		b.add_theme_font_size_override("font_size", 13)
 		var why := str(r.get("why", ""))
-		b.text = ("▸ " if i == _search_sel else "   ") + _term_label(int(r.id)) \
+		var label := "+ new termling" if r.get("quick", false) else _term_label(int(r.id))
+		b.text = ("▸ " if i == _search_sel else "   ") + label \
 			+ ("   —   " + why if why != "" else "")
-		var rid := int(r.id)
-		b.pressed.connect(func(): _search_choose(rid))
+		if r.get("quick", false):
+			b.pressed.connect(func(): _quick_spawn(_search_edit.text))
+		else:
+			var rid := int(r.id)
+			b.pressed.connect(func(): _search_choose(rid))
 		_search_list.add_child(b)
+		if i == _search_sel:
+			sel_btn = b
 		i += 1
+	_fit_search_scroll(sel_btn)
+
+
+# Grow the result list with its rows up to most of the screen, then scroll, and
+# keep the highlighted row in view.
+func _fit_search_scroll(sel_btn: Button) -> void:
+	var max_h := get_viewport().get_visible_rect().size.y \
+		/ (_bd_ui_scale if _bd_ui_scale > 0.0 else 1.0) * 0.6
+	_search_scroll.custom_minimum_size.y = minf(_search_list.get_combined_minimum_size().y, max_h)
+	if sel_btn == null:
+		return
+	await get_tree().process_frame   # let the containers lay the rows out first
+	if is_instance_valid(sel_btn) and sel_btn.is_inside_tree():
+		_search_scroll.ensure_control_visible(sel_btn)
 
 
 func _term_label(id: int) -> String:
@@ -3908,7 +3949,7 @@ func _move_search_sel(d: int) -> void:
 
 
 func _commit_search() -> void:
-	if _is_quick_query(_search_edit.text):
+	if not _search_rows.is_empty() and _search_rows[_search_sel].get("quick", false):
 		_quick_spawn(_search_edit.text)
 		return
 	# Enter jumps to the highlighted hit; with nothing to jump to, ask the AI.
@@ -3935,23 +3976,6 @@ func _search_choose(id: int) -> void:
 func _is_quick_query(text: String) -> bool:
 	var q := text.strip_edges().to_lower()
 	return q == "new" or q == "+" or q.begins_with("new ") or q.begins_with("+") or q.begins_with("spawn ")
-
-
-func _render_quick(text: String) -> void:
-	_search_rows = []
-	while _search_list.get_child_count() > 0:
-		var ch := _search_list.get_child(0)
-		_search_list.remove_child(ch)
-		ch.queue_free()
-	var b := Button.new()
-	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	b.focus_mode = Control.FOCUS_NONE
-	b.add_theme_font_size_override("font_size", 13)
-	var rest := text.strip_edges().trim_prefix("+").trim_prefix("new").trim_prefix("spawn").strip_edges()
-	b.text = "▸ + new termling" + ("   —   " + rest if rest != "" else "")
-	b.pressed.connect(func(): _quick_spawn(_search_edit.text))
-	_search_list.add_child(b)
-	_search_hint.text = QUICK_HINT
 
 
 func _quick_spawn(text: String) -> void:
@@ -4217,7 +4241,7 @@ func _end_preview(restore_view: bool) -> void:
 
 
 func _preview_selected() -> void:
-	if _search_sel < 0 or _search_sel >= _search_rows.size():
+	if _search_sel < 0 or _search_sel >= _search_rows.size() or _search_rows[_search_sel].get("quick", false):
 		return
 	_preview(int(_search_rows[_search_sel].id))
 

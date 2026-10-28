@@ -1,0 +1,6 @@
+.godot
+.import
+gdext/target
+*.tmp
+.DS_Store
+*.sync-conflict*
