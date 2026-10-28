@@ -27,6 +27,12 @@ KITTEN = os.environ.get("COVE_KITTEN") or os.path.join(
     HERE, "..", "kitty", "launcher", "kitty.app", "Contents", "MacOS", "kitten")
 SOCK = os.environ.get("COVE_KITTY_SOCKET", "unix:/tmp/cove-kitty")
 SNAPSHOTS = "/tmp/cove/sleep"   # the last screen of each sleeping agent, for cove-wake.py to repaint
+# An agent that won't finish exiting even after SIGKILL (ps state E) means the
+# kernel is wedged -- seen 2026-10-28 with a hung FSKit unmount, where every exit
+# that touched it blocked until a reboot. Its shell never gets the prompt back, so
+# cove-wake.py can't run and the termling is lost. Its pid goes here, and nothing
+# else is put to sleep while that pid lingers.
+WEDGED = os.path.join(SNAPSHOTS, "wedged-pid")
 
 
 class Skip(Exception):
@@ -135,11 +141,31 @@ def alive(pid):
         return True
 
 
+def exiting(pid):
+    return "E" in ps("-o", "stat=", "-p", str(pid))
+
+
+def wedged_pid():
+    """The pid of an earlier agent still stuck exiting, else None."""
+    try:
+        pid = int(open(WEDGED).read().strip())
+    except (OSError, ValueError):
+        return None
+    if alive(pid) and exiting(pid):
+        return pid
+    try:
+        os.unlink(WEDGED)   # it finally went (or a reboot reused nothing): sleep again
+    except OSError:
+        pass
+    return None
+
+
 def stop(pid):
+    """SIGTERM, then SIGKILL; True once the process is gone."""
     os.kill(pid, signal.SIGTERM)
     for _ in range(150):
         if not alive(pid):
-            return
+            return True
         time.sleep(0.1)
     log("pid %d ignored SIGTERM; SIGKILL" % pid)
     # It leads its own job's process group (the shell's job control), so its MCP
@@ -150,7 +176,12 @@ def stop(pid):
         else:
             os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        return True
+    for _ in range(50):
+        if not alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def snapshot(pane, sid):
@@ -173,6 +204,11 @@ def main():
         return 2
     agent, pid, pane = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
     min_idle = float(sys.argv[4]) if len(sys.argv) > 4 else 3 * 3600
+    stuck = wedged_pid()
+    if stuck:
+        log("pane %d: %s %d stays awake: pid %d is still stuck exiting (kernel wedged?)"
+            % (pane, agent, pid, stuck))
+        return 1
     if os.path.basename(ps("-o", "comm=", "-p", str(pid)).strip()) != agent:
         log("pane %d: pid %d is no longer %s; leaving it" % (pane, pid, agent))
         return 1
@@ -183,7 +219,16 @@ def main():
         return 1
     log("pane %d: %s %d (%s, idle %.1f h) -> asleep" % (pane, agent, pid, sid, idle / 3600))
     snap = snapshot(pane, sid)
-    stop(pid)
+    if not stop(pid):
+        state = ps("-o", "stat=", "-p", str(pid)).strip()
+        if "E" in state:
+            os.makedirs(SNAPSHOTS, exist_ok=True)
+            with open(WEDGED, "w") as f:
+                f.write("%d\n" % pid)
+        log("pane %d: pid %d won't exit after SIGKILL (state %s); no more sleeping until it "
+            "does. Its shell is stuck behind it; resume by hand with session %s"
+            % (pane, pid, state or "?", sid))
+        return 1
     time.sleep(1.5)   # the shell redraws its prompt
     # ^U clears anything left on the prompt line; the leading space keeps the
     # command out of zsh history (with HIST_IGNORE_SPACE).
