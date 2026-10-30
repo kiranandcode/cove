@@ -54,6 +54,8 @@ var _home_set := false     # anchored once position is final (first _process tic
 var _zone = null           # Rect2 the termling is confined to, or null = free wander
 var _shown_agent := ""     # agent the tag/colour were last set for (see _update_indicators)
 var _crew_awake := true    # carriers animating (paused while the whole group is off screen)
+var _idle_dt := 0.0        # time banked while an off-screen group skips its tick
+const OFFSCREEN_TICK := 0.25  # an off-screen, wandering group ticks at most this often
 
 # Every group's ground point, gathered once per frame for _separation (a method
 # call per sibling per group was ~5k GDScript calls a frame with 70 termlings).
@@ -228,17 +230,26 @@ func _carry_h() -> float:
 
 
 func _process(delta: float) -> void:
-	_t += delta
-	terminal.poll()
-	_layout(delta)
-	_update_indicators(delta)
-	# Off screen, the carriers' walk cycle is invisible: pause it. Movement and
-	# state still run here, so nothing jumps when the group comes back into view.
+	# Off screen, the carriers' walk cycle is invisible: pause it.
 	var awake := _group_on_screen()
 	if awake != _crew_awake:
 		_crew_awake = awake
 		_left.set_process(awake)
 		_right.set_process(awake)
+	# Ticking every group every frame was the Cove's main idle cost (120 termlings
+	# x 60 fps of GDScript). Off screen and just wandering, tick a few times a
+	# second with the banked time instead; on-screen checks above stay per-frame,
+	# so a group coming into view is caught up the same frame.
+	_idle_dt += delta
+	if not awake and _state == "wander" and not _dragging and not terminal.force_read \
+			and _idle_dt < OFFSCREEN_TICK:
+		return
+	delta = _idle_dt
+	_idle_dt = 0.0
+	_t += delta
+	terminal.poll()
+	_layout(delta)
+	_update_indicators(delta)
 
 	match _state:
 		"lifted":

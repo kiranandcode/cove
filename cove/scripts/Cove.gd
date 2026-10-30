@@ -398,11 +398,37 @@ func _build_world() -> void:
 	add_child(_world)
 
 
+# Idle frame cap: rendering the whole board at full rate was the Cove's main
+# idle CPU cost (~a core with 120 termlings) even with nothing moving. After
+# IDLE_AFTER_MS without input or a camera flight, drop to IDLE_FPS; any input
+# event restores the full rate before it is handled.
+const BUSY_FPS := 144
+const IDLE_FPS := 30
+const IDLE_AFTER_MS := 2000
+var _last_input_ms := 0
+
+
+func _wake_fps() -> void:
+	_last_input_ms = Time.get_ticks_msec()
+	if Engine.max_fps != BUSY_FPS:
+		Engine.max_fps = BUSY_FPS
+
+
+func _idle_fps() -> void:
+	if Engine.max_fps == IDLE_FPS:
+		return
+	if _fly_id != -1 or _bd_cam_goal != null or _moving:
+		_last_input_ms = Time.get_ticks_msec()
+	elif Time.get_ticks_msec() - _last_input_ms > IDLE_AFTER_MS:
+		Engine.max_fps = IDLE_FPS
+
+
 func _process(delta: float) -> void:
 	# _restore_window()'s window_set_mode can pump a re-entrant _process from
 	# inside _ready, before the world/camera exist. Wait until setup is done.
 	if _world == null or _cam == null:
 		return
+	_idle_fps()
 	_poll_hide_key()
 	_rescan_accum += delta
 	if _rescan_accum > 0.4:
@@ -1026,6 +1052,7 @@ func _order_by_proximity(from_id: int) -> Array:
 # Catch the spawn chord early (macOS can swallow Cmd-chords before they reach
 # _unhandled_input). Accept Cmd+N or Ctrl+N.
 func _input(event: InputEvent) -> void:
+	_wake_fps()
 	if _target_id != -1 and _target_input(event):
 		get_viewport().set_input_as_handled()
 		return
