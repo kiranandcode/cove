@@ -317,13 +317,16 @@ def watch(restore_first, since):
                 len(was), datetime.fromtimestamp(live.get("time", 0)).strftime("%m-%d %H:%M")), flush=True)
             rows, live = manifest(time.time() - since * 3600)
             restore([r for r in rows if r["live"]], False)
+    # Snapshot whenever abduco has sessions, without first asking kitty: with 100+
+    # termlings `kitten @ ls` can outlast its timeout, and gating on it once let six
+    # slow answers end the watcher, leaving live.json days stale for the next crash.
+    # Stop only when there's nothing to snapshot and kitty is gone too.
     misses = 0
     while misses < 6:
         time.sleep(30)
-        if _kitty_up():
+        if snapshot():
             misses = 0
-            snapshot()
-        else:
+        elif not _kitty_up():
             misses += 1
 
 
