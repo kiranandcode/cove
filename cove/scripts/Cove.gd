@@ -40,6 +40,16 @@ var _cycle_order: Array = []
 var _cycle_idx := 0
 var _cycle_active := false
 
+# Cmd+[ / Cmd+] focus history, like a browser's back/forward. Every termling you
+# focus (dismiss=true in _set_focus, so not pings or restores) pushes the one you
+# were on; back pops it, forward undoes a back. _hist_last survives unfocusing,
+# so A -> click empty ground -> B still goes back to A.
+const HIST_MAX := 50
+var _hist_back: Array = []
+var _hist_fwd: Array = []
+var _hist_last := -1
+var _hist_nav := false
+
 # camera / interaction
 var _cam: Camera2D
 var _panning := false
@@ -320,7 +330,27 @@ func _notification(what: int) -> void:
 		if _emacs_focused():
 			_emacs_cmd_key(KEY_Q)
 		else:
-			get_tree().quit()
+			_confirm_quit()
+
+
+# Cmd+Q sits next to Cmd+W/Cmd+A, so ask before closing the whole board. The
+# termlings survive a quit anyway (abduco), but the board itself goes away.
+var _quit_asking := false
+
+func _confirm_quit() -> void:
+	if _quit_asking:
+		return
+	if not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG):
+		get_tree().quit()
+		return
+	_quit_asking = true
+	DisplayServer.dialog_show("Quit Cove?",
+		"Your terminals keep running and come back when you start Cove again.",
+		PackedStringArray(["Quit", "Cancel"]),
+		func(button: int) -> void:
+			_quit_asking = false
+			if button == 0:
+				get_tree().quit())
 
 
 # Cmd+H never reaches _input either: AppKit hides the app first. CoveApp swallows
@@ -962,6 +992,14 @@ func _close_origin(id: int) -> void:
 # dismiss: this is you attending to it, so its notification goes. Focus that
 # isn't you (a ping taking the camera, a drag, restoring after a reload) keeps it.
 func _set_focus(id: int, dismiss := true) -> void:
+	if dismiss and id != -1 and not _hist_nav:
+		if _hist_last != -1 and _hist_last != id:
+			_hist_back.erase(_hist_last)
+			_hist_back.append(_hist_last)
+			if _hist_back.size() > HIST_MAX:
+				_hist_back.pop_front()
+			_hist_fwd.clear()
+		_hist_last = id
 	_focused_id = id
 	for oid in _groups:
 		_groups[oid].terminal.set_focused(oid == id)
@@ -1034,6 +1072,24 @@ func _cycle_focus(dir := 1) -> void:
 			# keep the camera glued if we were following, otherwise glide over to it
 			_jump_focus(target, _tracking_id != -1)
 			return
+
+
+# Cmd+[ (dir -1) goes back to the termling you were on before; Cmd+] (dir +1)
+# goes forward again. Closed termlings are skipped.
+func _hist_go(dir: int) -> void:
+	var src := _hist_back if dir < 0 else _hist_fwd
+	var dst := _hist_fwd if dir < 0 else _hist_back
+	while not src.is_empty():
+		var target: int = src.pop_back()
+		if not _groups.has(target) or target == _hist_last:
+			continue
+		if _groups.has(_hist_last):
+			dst.append(_hist_last)
+		_hist_last = target
+		_hist_nav = true
+		_jump_focus(target, true, _fit_zoom_for(_groups[target]))
+		_hist_nav = false
+		return
 
 
 func _order_by_proximity(from_id: int) -> Array:
@@ -1121,8 +1177,11 @@ func _input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		return
 	# An Emacs critter takes every key (Cmd is Emacs' meta: M-c, M-v, M-f, M-;
-	# ...), except Ctrl+` / Ctrl+Tab, which still cycle termlings.
-	if _emacs_focused() and not (event.ctrl_pressed and not event.meta_pressed
+	# ...), except Ctrl+` / Ctrl+Tab, which still cycle termlings, and Cmd+[ / ],
+	# which go back / forward.
+	var is_hist: bool = (event.meta_pressed and not event.ctrl_pressed
+			and event.keycode in [KEY_BRACKETLEFT, KEY_BRACKETRIGHT])
+	if _emacs_focused() and not is_hist and not (event.ctrl_pressed and not event.meta_pressed
 			and (event.keycode in [KEY_QUOTELEFT, KEY_TAB] or event.physical_keycode == KEY_QUOTELEFT)):
 		_on_key(event)
 		get_viewport().set_input_as_handled()
@@ -1152,6 +1211,11 @@ func _input(event: InputEvent) -> void:
 	# (same ring as Ctrl+`). Terminals can't tell Ctrl+Tab from Tab, so none is lost.
 	if event.keycode == KEY_TAB and event.ctrl_pressed and not event.meta_pressed:
 		_cycle_focus(-1 if event.shift_pressed else 1)
+		get_viewport().set_input_as_handled()
+		return
+	# Cmd+[ / Cmd+] -> back to the termling you were on before / forward again.
+	if is_hist:
+		_hist_go(-1 if event.keycode == KEY_BRACKETLEFT else 1)
 		get_viewport().set_input_as_handled()
 		return
 	# Any other real keypress (not a bare modifier) ends the cycle run, so the
