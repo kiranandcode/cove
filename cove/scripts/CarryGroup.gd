@@ -145,7 +145,6 @@ func pickup_hop() -> void:
 func set_drag_pos(world_pos: Vector2) -> void:
 	# No clamp: drag a termling anywhere. It holds where dropped (end_drag_move
 	# sets _goal), the ground grid follows the camera, and Cmd+K finds strays.
-	# Only idle wander stays within `bounds`.
 	position = world_pos
 
 
@@ -178,10 +177,10 @@ func _pick_target() -> void:
 	var c := _home if _home_set else position
 	var ang := randf() * TAU
 	var r := sqrt(randf()) * WANDER_RADIUS   # sqrt = uniform over the disc
+	# No clamp to `bounds`: the ground is endless (the grid follows the camera), and
+	# clamping marched every loose termling homed outside that box toward the origin
+	# once a restart dropped the _goal that had been holding it in place.
 	_target = c + Vector2(cos(ang), sin(ang)) * r
-	# Keep the pick on the ground even when home sits near the world edge.
-	_target.x = clampf(_target.x, bounds.position.x + 160, bounds.end.x - 160)
-	_target.y = clampf(_target.y, bounds.position.y + 160, bounds.end.y - 120)
 
 
 # --- zones: confine idle wander to a named region on the ground --------------
