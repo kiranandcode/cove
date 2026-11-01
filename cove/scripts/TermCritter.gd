@@ -608,7 +608,7 @@ func set_dimmed(alpha: float) -> void:
 # Like set_dimmed but eased over time — used for the tracked-termling occluder
 # fade so a termling wandering in front of the camera target doesn't pop.
 func ease_dim(alpha: float, delta: float) -> void:
-	screen.modulate.a = lerp(screen.modulate.a, alpha, 12.0 * delta)
+	screen.modulate.a = lerp(screen.modulate.a, alpha, 1.0 - exp(-12.0 * delta))
 
 
 # Map a world position to a terminal cell (col,row), clamped. Used for mouse.

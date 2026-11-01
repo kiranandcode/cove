@@ -275,7 +275,7 @@ func _process(delta: float) -> void:
 				_home = position
 				_home_set = true
 				_pick_target()
-			_rig.position.y = lerp(_rig.position.y, 0.0, 12.0 * delta)
+			_rig.position.y = lerp(_rig.position.y, 0.0, _ease(12.0, delta))
 			if _dragging:
 				# The mouse owns the position; carriers just hustle to keep up.
 				_left.set_state("walk"); _right.set_state("walk")
@@ -392,7 +392,7 @@ func _update_indicators(delta: float) -> void:
 	# (otherwise it reads as a permanent grey shadow behind every terminal).
 	var pulse := 0.5 + 0.35 * sin(_t * 4.0)
 	var target_a := (pulse if _busy else 0.0)
-	var a: float = lerp(_aura.modulate.a, target_a * 0.5, 6.0 * delta)
+	var a: float = lerp(_aura.modulate.a, target_a * 0.5, _ease(6.0, delta))
 	if target_a == 0.0 and a < 0.002:
 		a = 0.0   # settle, instead of creeping toward 0 (and redrawing) forever
 	var m := Color(col.r, col.g, col.b, a)
@@ -407,13 +407,25 @@ func _update_indicators(delta: float) -> void:
 		_bang.position.y += -absf(sin(_t * 8.0)) * 8.0
 
 
+# Easing weight for lerp(cur, goal, w) that stays in [0, 1) for any delta. A plain
+# rate * delta goes past 2 on an off-screen group's banked 0.25 s tick, and then
+# each step overshoots further than the last: shadows ballooned into flickering
+# black blobs over the board.
+static func _ease(rate: float, delta: float) -> float:
+	return 1.0 - exp(-rate * delta)
+
+
 func _restore_shadow(delta: float) -> void:
 	if not _term_shadow:
 		return
 	var ts: Vector2 = terminal.onscreen_size()
 	var base := maxf(ts.x, 40.0) * 0.95 / 128.0
-	_term_shadow.scale = _term_shadow.scale.lerp(Vector2(base, base * 0.4), 8.0 * delta)
-	_term_shadow.modulate.a = lerp(_term_shadow.modulate.a, 0.34, 8.0 * delta)
+	if not _term_shadow.scale.is_finite() or absf(_term_shadow.scale.x) > base * 4.0:
+		_term_shadow.scale = Vector2(base, base * 0.4)   # recover one that already blew up
+	if not is_finite(_term_shadow.modulate.a):
+		_term_shadow.modulate.a = 0.34
+	_term_shadow.scale = _term_shadow.scale.lerp(Vector2(base, base * 0.4), _ease(8.0, delta))
+	_term_shadow.modulate.a = lerp(_term_shadow.modulate.a, 0.34, _ease(8.0, delta))
 
 
 # --- lift / drop ------------------------------------------------------------
