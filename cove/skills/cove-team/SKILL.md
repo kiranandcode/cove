@@ -61,11 +61,11 @@ Loop on `wait(mode="any")`:
   - Went wrong: `kill` it and respawn fresh with a sharper prompt. Once only.
     After that, leave it up and `status(blocked, "<task>: <why>")`.
 - **Asking a question or a permission prompt**: answer it with `send` if the
-  answer is in the task. Otherwise `status(needs_you, "<task> asks …")` and keep
+  answer is in the task. Otherwise `status(needs_you, "<task> asks …", target=<child>)` and keep
   waiting on the others.
 - **Timed out**: `wait` again.
-- **`trust_prompt: true` from spawn**: the user accepts the folder.
-  `status(needs_you, ...)`.
+- **`trust_prompt: true` from spawn**: the user accepts the folder. spawn has
+  already queued the child for them; `wait` on it.
 
 ## 5. Finish
 

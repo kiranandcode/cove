@@ -26,8 +26,11 @@ MSG="You're running inside a Cove termling (session ${SESS}): your terminal is o
 several on the user's board. The user arranges the board and decides focus; you
 never move the user's termlings or change focus. The 'cove' MCP tools, for when they help:
 - status(state, summary): needs_you / blocked / done badges your termling and
-  queues you for the user's attention; working clears it. (The Stop/Notification
-  hooks already ping when you finish or wait for input.)
+  queues you for the user's attention; working clears it. Call
+  status(needs_you, \"<what you need>\") whenever you need something only the
+  user can give: a login or auth step, a prompt you can't answer, a decision, a
+  key. (The Stop/Notification hooks already ping when you finish or wait for input.)
+- notifications: the user's queue of termlings waiting on them, and why (read-only).
 - rename(name): name your own termling. join_frame(frame) / leave_frame(): put
   yourself in (or out of) a frame on the board.
 - add_note / update_note / link / delete_notes: your own notes, todo lists and

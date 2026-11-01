@@ -53,9 +53,9 @@ Keep the prompts short, as the user would type them.
    command="claude", prompt="Please review <PR url>", link_text="r<k>")`.
 2. `wait(ids=[reviewer])` until its turn ends, then `read(reviewer, lines=200)`
    to see the review. If it's stuck on a question or a permission prompt, answer
-   it with `send` if you can. Otherwise `status(needs_you, ...)` and wait again.
+   it with `send` if you can. Otherwise `status(needs_you, ..., target=reviewer)` and wait again.
    (If `spawn` returned `trust_prompt: true`, the user has to accept the folder
-   first: `status(needs_you, ...)`.)
+   first; spawn has already put the reviewer on their notification queue.)
 3. Judge the review yourself:
    - **No issues** (it says approve / LGTM): `kill` it and go to **Finish**.
    - **Issues**: `send(to=reviewer, text="Please fix these issues and update the PR")`,

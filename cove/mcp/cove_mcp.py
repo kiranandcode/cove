@@ -37,6 +37,7 @@ REPLY_WAIT = 1.5   # seconds to wait for Godot to confirm a command
 
 EVENTS = os.path.join(DIR, "events")   # <session>.jsonl: that agent's Stop/Notification hooks
 MAIL = os.path.join(DIR, "mail")       # <session>.jsonl: report()s from its children
+STATUS = os.path.join(DIR, "status")   # <session>.json: that termling's latest status() call
 SHOTS = os.path.join(DIR, "shots")
 LINEAGE = os.path.expanduser("~/.local/state/cove/lineage.json")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -127,7 +128,8 @@ def send(path, obj):
     """Queue a line for Godot and return its answer. A Cove build that doesn't
     write replies yet gets {"ok": true, "confirmed": false}."""
     req = uuid.uuid4().hex[:12]
-    _append(path, dict(obj, req=req, session=my_session()))
+    # (a notify line names the termling it's about, which may be a child's)
+    _append(path, dict({"session": my_session()}, **obj, req=req))
     r = _await_reply(req)
     if r is None:
         return {"ok": True, "confirmed": False}
@@ -275,6 +277,57 @@ def require_child(ref):
     if not sess or not _is_descendant(t.get("session", ""), sess):
         raise ValueError("termling %r isn't one you spawned; you can only drive your own children" % ref)
     return t
+
+
+def _notify(t, state, summary=""):
+    """Queue termling t for the user's attention (or clear it with 'working'),
+    as its own Stop/Notification hooks do."""
+    cwd = str(t.get("cwd", ""))
+    sess = str(t.get("session", ""))
+    if sess:
+        # Kept apart from events/, which a parent's wait() treats as the turn ending.
+        try:
+            os.makedirs(STATUS, exist_ok=True)
+            tmp = os.path.join(STATUS, sess + ".json.tmp")
+            with open(tmp, "w") as f:
+                json.dump({"ts": int(time.time()), "state": state, "summary": summary,
+                           "by": my_session()}, f)
+            os.replace(tmp, os.path.join(STATUS, sess + ".json"))
+        except OSError:
+            pass
+    return send(NOTIFY, {"ts": int(time.time()), "pane": t.get("pane_id"),
+                         "session": t.get("session", ""), "event": state, "summary": summary,
+                         "cwd": cwd, "project": os.path.basename(cwd)})
+
+
+def _notifications():
+    """The user's "needs you" queue, oldest first, with why each one is there:
+    its latest status() call or Stop/Notification hook, whichever is newer."""
+    st = read_state()
+    by_id = {t.get("id"): t for t in _terms()}
+    now = time.time()
+    out = []
+    for q in st.get("attention_queue", []):
+        t = by_id.get(q.get("id"), {})
+        sess = q.get("session") or t.get("session", "")
+        why = {}
+        ev = _events(sess) if sess else []
+        if ev:
+            why = {"ts": ev[-1].get("ts", 0), "event": ev[-1].get("event")}
+        try:
+            with open(os.path.join(STATUS, sess + ".json")) as f:
+                s = json.load(f)
+            if s.get("ts", 0) >= why.get("ts", 0):
+                why = {"ts": s["ts"], "event": s.get("state"), "summary": s.get("summary", "")}
+                if s.get("by") and s["by"] != sess:
+                    why["queued_by"] = s["by"]
+        except (OSError, ValueError, KeyError):
+            pass
+        if why.get("ts"):
+            why["waiting_s"] = int(now - why["ts"])
+        out.append(dict({k: t.get(k) for k in ("id", "name", "agent", "zone", "project", "cwd", "busy")},
+                        session=sess, **why))
+    return {"queue": out, "focused": st.get("focused"), "you": (me() or {}).get("id")}
 
 
 def _events(sess):
@@ -622,6 +675,9 @@ TOOLS = [
     {"name": "list_terminals",
      "description": "Every termling in the Cove: id, session, name, agent (claude/codex/opencode/shell), busy/attention, the frame it belongs to (container), cwd, project, title. Also the board's frames ('zones': id, name, rect). Read-only.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "notifications",
+     "description": "The user's notification queue: termlings waiting for their attention, oldest first. Each has id, name, agent, frame (zone), project, session, and why it's there: event (needs_you/blocked/done from status(), or Stop/Notification from the agent's hooks), summary, queued_by (when a parent queued its child), waiting_s. Also the termling the user has focused. Read-only: attending one is the user's call.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "board",
      "description": "Read the shapes on the Cove's board: the user's frames, boxes, text and arrows, plus agents' notes. mine=true returns only the shapes you own. Read-only.",
      "inputSchema": {"type": "object", "properties": {"mine": {"type": "boolean"}}}},
@@ -629,9 +685,10 @@ TOOLS = [
      "description": "Find the termling(s) matching a natural-language description of what they're doing, e.g. 'the agent working on the auth refactor', 'the one running the tests'. Ranks termlings over their name, agent, title, project, last event and cwd. Returns {id, why, ranked:[{id,why}], source}. Doesn't change the user's focus.",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "status",
-     "description": "Tell the user how your work stands. needs_you, blocked and done put a '!' badge on your termling and queue you for the user's attention: focus jumps to you as soon as they're free, so you don't need to repeat it. working clears it. The Stop/Notification hooks already ping when you finish or wait for input; use this for anything more specific. summary: one short line.",
+     "description": "Tell the user how your work stands, or that you need them. Call needs_you whenever you need something only the user can give: a login or auth step, a prompt you can't answer, a decision, a key; put what you need in summary. needs_you, blocked and done put a '!' badge on your termling and queue you for the user's attention: focus jumps to you as soon as they're free, so you don't need to repeat it. working clears it. The Stop/Notification hooks already ping when you finish or wait for input; use this for anything more specific. summary: one short line. target (a child's id, session or name) queues one of YOUR children instead, e.g. one stuck on a prompt only the user can answer.",
      "inputSchema": {"type": "object", "properties": {
-         "state": {"type": "string", "enum": STATUSES}, "summary": {"type": "string"}},
+         "state": {"type": "string", "enum": STATUSES}, "summary": {"type": "string"},
+         "target": {"type": "string", "description": "one of your children (default: you)"}},
          "required": ["state"]}},
     {"name": "rename",
      "description": "Name your own termling (shown on its nameplate), e.g. 'auth-refactor', 'tests'. Empty resets to the default. You can only name yourself.",
@@ -868,6 +925,8 @@ def _call_tool(name, args):
         st = read_state()
         return {"terminals": st.get("terminals", []), "zones": st.get("zones", []),
                 "you": (me() or {}).get("id")}
+    if name == "notifications":
+        return _notifications()
     if name == "board":
         shapes = read_board().get("shapes", [])
         if args.get("mine"):
@@ -880,11 +939,8 @@ def _call_tool(name, args):
         state = str(args["state"])
         if state not in STATUSES:
             raise ValueError("state must be one of " + ", ".join(STATUSES))
-        t = require_me()
-        cwd = str(t.get("cwd", ""))
-        return send(NOTIFY, {"ts": int(time.time()), "pane": t.get("pane_id"), "event": state,
-                             "summary": str(args.get("summary", "")), "cwd": cwd,
-                             "project": os.path.basename(cwd)})
+        t = require_child(args["target"]) if args.get("target") else require_me()
+        return _notify(t, state, str(args.get("summary", "")))
     if name == "rename":
         t = require_me()
         return send(CMDS, {"cmd": "rename", "id": t["id"], "name": str(args["name"])})
@@ -1050,8 +1106,10 @@ def _call_tool(name, args):
                 res.update(_settle_claude(ct, _same_project(cwd, t.get("cwd", "")),
                                           bool(args.get("auto_mode", True))))
                 if res["trust_prompt"]:
+                    _notify(ct, "needs_you", "trust %s?" % cwd)
+                    res["queued"] = True
                     res["note"] = ("it's asking whether to trust %s, outside your repo; that's the "
-                                   "user's call: status(needs_you, ...) and wait" % cwd)
+                                   "user's call, so it's on their notification queue: wait for it" % cwd)
         return res
     if name == "children":
         sess = my_session()

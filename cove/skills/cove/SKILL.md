@@ -1,6 +1,6 @@
 ---
 name: cove
-description: Work inside the Cove, the user's board of live terminals ("termlings"). Use when you're running in a Cove termling (COVE=1) and want to tell the user your status, name your own termling, put yourself in a frame, keep your own notes or todo lists on the board, or look up other termlings, or orchestrate child termlings (spawn agents into frames, type into them, wait for them, screenshot the board). Agents never move the user's termlings or change focus; the user arranges the board.
+description: Work inside the Cove, the user's board of live terminals ("termlings"). Use when you're running in a Cove termling (COVE=1) and want to tell the user your status or that you need them (login, a prompt, a decision), read the user's notification queue, name your own termling, put yourself in a frame, keep your own notes or todo lists on the board, or look up other termlings, or orchestrate child termlings (spawn agents into frames, type into them, wait for them, screenshot the board). Agents never move the user's termlings or change focus; the user arranges the board.
 ---
 # The Cove
 
@@ -37,8 +37,23 @@ error if you aren't in one.
   isn't focused on anything, focus jumps to you; otherwise you wait in a queue,
   and focus comes to you when they leave their current termling. Call it once;
   don't repeat it. `working` clears it.
+- **`status(state, summary?, target=<child>)`**: the same for one of your
+  children, e.g. one stuck on a question only the user can answer: it goes on
+  the user's queue so they can jump to it when they're ready.
 - The Stop/Notification hooks already ping when you finish or wait for input.
   Use `status` for something more specific ("blocked: need the API key").
+- **When to call it**: any time you need something only the user can give. A
+  login or auth step (browser sign-in, 2FA, a passkey, `gh auth login`, an SSO
+  refresh), a permission or trust prompt you can't answer, a decision or question,
+  a secret or API key. Say what you need in the summary
+  (`status(needs_you, "log in to aws sso")`), then wait. A question printed in
+  your terminal alone is easy to miss on a board of dozens.
+- **`notifications()`**: read the user's queue, oldest first. Each entry has the
+  termling's id, name, agent, frame, session and why it's there: `event`
+  (needs_you/blocked/done from `status`, or Stop/Notification from its hooks),
+  `summary`, `queued_by` when a parent queued it, and `waiting_s`. Read-only. Use
+  it to check whether you're already queued, or, as an orchestrator, which of your
+  children are waiting on the user.
 
 ## Describing yourself
 
@@ -83,7 +98,8 @@ frames → termlings → steer); `iterate-pr` is the PR version.
   free space beside you), with a dashed grey arrow from your termling to it. `command` runs in
   its shell, e.g. `claude` (a claude child is shift+tabbed into auto mode unless
   `auto_mode=false`), and its folder-trust dialog is accepted when `cwd` is your
-  own repo or a worktree of it (otherwise `trust_prompt: true`: ask the user).
+  own repo or a worktree of it (otherwise `trust_prompt: true`, and the child is already on the user's
+  notification queue: just `wait` for it).
   `prompt` becomes that agent's first message. Returns
   `{id, session, rect, zone}`.
 - **`send(to, text?, enter?, keys?)`**: type into a child. Multi-line text is
