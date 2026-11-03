@@ -202,7 +202,9 @@ func runAttach(args []string) error {
 				c.upgrade(oldTTY)
 				continue
 			}
-			// The termling closed: detach. The remote session keeps running.
+			// The termling closed: detach. The remote session keeps running,
+			// and its window on the host closes.
+			c.sendLabel(true)
 			c.outMu.Lock()
 			os.Stdout.Write(c.pred.clear())
 			c.outMu.Unlock()
@@ -866,6 +868,8 @@ type mirrorState struct {
 	stamp   map[string]string
 	sentAt  map[string]time.Time
 	replies int64
+	label   []byte    // the label last sent on this connection
+	labelAt time.Time // when the termling's name was last looked up
 }
 
 var mirror = mirrorState{stamp: map[string]string{}, sentAt: map[string]time.Time{}}
@@ -875,7 +879,70 @@ func (c *client) resetMirror() {
 	mirror.stamp = map[string]string{}
 	mirror.sentAt = map[string]time.Time{}
 	mirror.replies = -1
+	mirror.label = nil
+	mirror.labelAt = time.Time{}
 	mirror.mu.Unlock()
+}
+
+// termlingName is this termling's name on the local Cove board.
+func (c *client) termlingName() string {
+	b, err := os.ReadFile(filepath.Join(c.coveDir, "state.json"))
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		Terminals []struct {
+			Session string `json:"session"`
+			Name    string `json:"name"`
+		} `json:"terminals"`
+	}
+	if json.Unmarshal(b, &st) != nil {
+		return ""
+	}
+	for _, t := range st.Terminals {
+		if t.Session == c.h.Session {
+			return t.Name
+		}
+	}
+	return ""
+}
+
+// sendLabel tells the daemon what the Cove calls this termling, so the
+// host's own view of the session (cove-remote windows) wears the same
+// nameplate, or that the termling closed. Daemons before protoVersion 3
+// ignore it.
+func (c *client) sendLabel(closed bool) {
+	if c.coveDir == "" {
+		return
+	}
+	name := c.termlingName()
+	mirror.mu.Lock()
+	mirror.labelAt = time.Now()
+	mirror.mu.Unlock()
+	if name == "" && !closed {
+		return
+	}
+	b, _ := json.Marshal(label{Name: name, From: "mac", Closed: closed})
+	mirror.mu.Lock()
+	same := bytes.Equal(b, mirror.label)
+	mirror.mu.Unlock()
+	if same {
+		return
+	}
+	c.connMu.Lock()
+	fw := c.fw
+	c.connMu.Unlock()
+	if fw == nil {
+		return
+	}
+	if fw.write(fLabel, b) == nil {
+		mirror.mu.Lock()
+		mirror.label = b
+		mirror.mu.Unlock()
+		if closed {
+			time.Sleep(200 * time.Millisecond) // let ssh carry it before we go
+		}
+	}
 }
 
 // The world files change every second (termlings walk), so they're sent at
@@ -903,6 +970,12 @@ func (c *client) mirrorLoop() {
 		c.connMu.Unlock()
 		if fw == nil {
 			continue
+		}
+		mirror.mu.Lock()
+		due := time.Since(mirror.labelAt) > 2*time.Second
+		mirror.mu.Unlock()
+		if due {
+			c.sendLabel(false)
 		}
 		for _, name := range []string{"state.json", "board.json"} {
 			p := filepath.Join(c.coveDir, name)

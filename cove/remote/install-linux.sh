@@ -9,6 +9,13 @@
 # the Mac's path; it is then recorded as the host's `bin` setting in
 # ~/.config/cove-remote/hosts so attach, ls and kill run it there.
 #
+# Then re-execs the host's running session daemons in place on the new
+# binary (`cove-remote local-upgrade`): their programs never notice and their
+# clients reconnect at the byte they reached. Daemons older than the view
+# protocol can't do that and are left alone (it says so); `cove-remote
+# upgrade HOST --shim SESSION` fronts one so it can be viewed and upgraded.
+# A host running `cove-remote windows` as a user service gets it restarted.
+#
 # Also installs kitty's terminfo as ~/.terminfo/x/xterm-kitty on the host, in
 # case the host has no kitty checkout next to the binary.
 set -eu
@@ -37,3 +44,4 @@ scp -q "$out" "$host:$dest.new"
 scp -q "$here/../../terminfo/x/xterm-kitty" "$host:.terminfo/x/xterm-kitty"
 ssh -o BatchMode=yes "$host" "chmod +x '$dest.new' && mv -f '$dest.new' '$dest' && '$dest' local-ls >/dev/null"
 echo "installed $out as $host:$dest"
+ssh -o BatchMode=yes "$host" "'$dest' local-upgrade; systemctl --user try-restart cove-remote-windows 2>/dev/null || true"

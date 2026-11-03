@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -122,6 +123,15 @@ func dialOrStart(h hello) (net.Conn, error) {
 }
 
 // --- daemon ------------------------------------------------------------------
+//
+// One daemon per session. It serves any number of clients at once: the Mac's
+// termling (through a bridge) and viewers on the host itself (`view`), each
+// with its own output position, so every one sees every byte and any of them
+// can type. The pty is as big as the client that most recently resized or
+// typed (tmux's "latest"); a viewer that only watches never resizes it.
+//
+// The output comes from the program's pty, or, for a shim (shim.go), from an
+// older single-client daemon that this one fronts.
 
 type daemon struct {
 	mu    sync.Mutex
@@ -130,32 +140,75 @@ type daemon struct {
 	start int64 // offset of ring[0]
 	head  int64 // offset of the next output byte
 
-	inRecv   int64
-	inClient string // whose input stream inRecv counts
+	inRecv map[string]int64     // input bytes received, per client process
+	inSeen map[string]time.Time // when each client last attached (to prune inRecv)
 
-	ptmx     *os.File
-	cmd      *exec.Cmd
-	exited   bool
-	exitCode int
+	clients    map[*dconn]bool
+	board      *dconn // the newest non-viewer client: cove-dir lines go to it
+	attaches   int
+	sizeOwner  string // client id whose size the pty has
+	cols, rows int
 
-	cur       *dconn
-	clients   int
-	delivered bool // a client got the EXIT frame
+	exited     bool
+	exitCode   int
+	delivered  bool // a client got the EXIT frame
+	lastDetach time.Time
 
-	dir, coveDir string
-	meta         []byte
+	h       hello // what started the session
+	created int64
+	dir     string
+	coveDir string // the remote agent's KITTY_COVE_DIR
+	outDir  string // where cove-dir lines wait for the Mac (coveDir, or a shim's own)
+	meta    []byte
+	label   []byte
+
+	pid  int // the session's program (its process group leader)
+	proc *os.Process
+	ptmx *os.File
+	up   *upstream // set for a shim
+	// upWait holds clients off until a shim has the old daemon's history up
+	// to where it stood when we connected, so a resuming client finds its byte.
+	upWait  bool
+	upUntil int64
+
+	ln        *net.UnixListener
+	upgrading bool
+	parked    chan struct{} // the output reader stopped for an upgrade
+	resume    chan struct{} // the upgrade failed: carry on
 
 	activityAt atomic.Int64 // unix nanos of the last last-activity write
 }
 
 type dconn struct {
-	c     net.Conn
-	fw    *frameWriter
-	alive bool
+	c      net.Conn
+	fw     *frameWriter
+	alive  bool
+	client string
+	viewer bool
+	cols   int
+	rows   int
 }
 
-func runServe(arg string) error {
-	raw, err := base64.StdEncoding.DecodeString(arg)
+func newDaemon(h hello) *daemon {
+	d := &daemon{h: h, dir: sessionDir(h.Session), inRecv: map[string]int64{}, inSeen: map[string]time.Time{},
+		clients: map[*dconn]bool{}, lastDetach: time.Now(), parked: make(chan struct{}, 1), resume: make(chan struct{}, 1)}
+	d.cond = sync.NewCond(&d.mu)
+	d.coveDir = filepath.Join(d.dir, "cove")
+	d.outDir = d.coveDir
+	for _, sub := range []string{"events", "mail", "prompts", "shots"} {
+		os.MkdirAll(filepath.Join(d.coveDir, sub), 0o700)
+	}
+	return d
+}
+
+func runServe(args []string) error {
+	if len(args) == 2 && args[0] == "--handoff" {
+		return resumeHandoff(args[1])
+	}
+	if len(args) == 2 && args[0] == "--shim" {
+		return runShimDaemon(args[1])
+	}
+	raw, err := base64.StdEncoding.DecodeString(args[0])
 	if err != nil {
 		return err
 	}
@@ -163,63 +216,115 @@ func runServe(arg string) error {
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return err
 	}
-	d := &daemon{dir: sessionDir(h.Session)}
-	d.cond = sync.NewCond(&d.mu)
-	d.coveDir = filepath.Join(d.dir, "cove")
-	for _, sub := range []string{"events", "mail", "prompts", "shots"} {
-		os.MkdirAll(filepath.Join(d.coveDir, sub), 0o700)
-	}
+	d := newDaemon(h)
 	sock := filepath.Join(d.dir, "sock")
 	if c, err := net.Dial("unix", sock); err == nil {
 		c.Close()
 		return errors.New("session already running")
 	}
 	os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
 	if err != nil {
 		return err
 	}
-	defer os.Remove(sock)
+	ln.SetUnlinkOnClose(false) // an upgrade hands the socket on; the end removes the dir
+	d.ln = ln
 	if err := d.startChild(h); err != nil {
+		os.Remove(sock)
 		return err
 	}
-	log.Printf("session %s: pid %d, cmd %q, cwd %q", h.Session, d.cmd.Process.Pid, h.Cmd, h.Cwd)
-	info, _ := json.Marshal(map[string]any{"session": h.Session, "cmd": h.Cmd, "cwd": h.Cwd,
-		"pid": d.cmd.Process.Pid, "daemon": os.Getpid(), "created": time.Now().Unix()})
-	os.WriteFile(filepath.Join(d.dir, "info.json"), info, 0o600)
+	d.created = time.Now().Unix()
+	log.Printf("session %s: pid %d, cmd %q, cwd %q", h.Session, d.pid, h.Cmd, h.Cwd)
+	d.writeInfo()
 	d.touchActivity()
 	if os.Getenv("COVE_REMOTE_NO_CAFFEINATE") == "" {
 		keepAwake(os.Getpid())
 	}
-	go d.readPty()
-	go d.watchMeta()
+	return d.run()
+}
+
+func (d *daemon) writeInfo() {
+	info, _ := json.Marshal(map[string]any{"session": d.h.Session, "cmd": d.h.Cmd, "cwd": d.h.Cwd,
+		"pid": d.pid, "daemon": os.Getpid(), "created": d.created, "proto": protoVersion})
+	writeAtomic(filepath.Join(d.dir, "info.json"), info)
+}
+
+func writeAtomic(p string, b []byte) {
+	if os.WriteFile(p+".tmp", b, 0o600) == nil {
+		os.Rename(p+".tmp", p)
+	}
+}
+
+// run serves until the session is over: its program ended and a client saw
+// that, or nobody has looked for an hour since.
+func (d *daemon) run() error {
+	if d.up != nil {
+		go d.up.loop(d)
+	} else {
+		go d.readPty()
+		go d.watchMeta()
+	}
 	go d.pumpCoveDir()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go d.serveConn(c)
-		}
-	}()
-	// Linger after the program ends until a client has seen the exit, but no
-	// longer than an hour with nobody attached.
+	go d.acceptLoop()
+	go d.signals()
+	d.writeStatus()
 	for {
 		time.Sleep(time.Second)
+		if d.up != nil {
+			d.up.keepSocket(d)
+		}
 		d.mu.Lock()
-		done := d.exited && (d.delivered || (d.cur == nil && time.Since(lastDetach) > time.Hour))
+		done := d.exited && (d.delivered || (len(d.clients) == 0 && time.Since(d.lastDetach) > time.Hour))
 		d.mu.Unlock()
 		if done {
 			time.Sleep(500 * time.Millisecond)
-			ln.Close()
+			d.ln.Close()
 			os.RemoveAll(d.dir)
 			return nil
 		}
 	}
 }
 
-var lastDetach = time.Now()
+func (d *daemon) acceptLoop() {
+	for {
+		d.mu.Lock()
+		ln := d.ln
+		d.mu.Unlock()
+		c, err := ln.Accept()
+		if err != nil {
+			d.mu.Lock()
+			swapped := d.ln != ln
+			d.mu.Unlock()
+			if swapped {
+				continue
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		go d.serveConn(c)
+	}
+}
+
+func (d *daemon) signals() {
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGUSR2, syscall.SIGTERM, syscall.SIGINT)
+	for s := range sigs {
+		if s == syscall.SIGUSR2 {
+			if err := d.upgrade(); err != nil {
+				log.Printf("upgrade: %v", err)
+			}
+			continue
+		}
+		if d.up != nil {
+			d.up.unshim(d)
+			os.Exit(0)
+		}
+		// A plain daemon ends its session, as before.
+		syscall.Kill(-d.pid, syscall.SIGHUP)
+		os.RemoveAll(d.dir)
+		os.Exit(0)
+	}
+}
 
 func (d *daemon) startChild(h hello) error {
 	shell := os.Getenv("SHELL")
@@ -255,7 +360,8 @@ func (d *daemon) startChild(h hello) error {
 	if err != nil {
 		return err
 	}
-	d.ptmx, d.cmd = ptmx, cmd
+	d.ptmx, d.proc, d.pid = ptmx, cmd.Process, cmd.Process.Pid
+	d.cols, d.rows, d.sizeOwner = cols, rows, h.Client
 	return nil
 }
 
@@ -310,14 +416,37 @@ func hasKittyTerminfo(dirs ...string) bool {
 	return false
 }
 
+// appendOutput adds program output at offset off (the pty's next byte, or
+// what an upstream daemon says). Called with d.mu held.
+func (d *daemon) appendOutput(off int64, b []byte) {
+	if end := off + int64(len(b)); end <= d.head {
+		return
+	} else if off < d.head {
+		b = b[d.head-off:]
+	} else if off > d.head { // a gap (only an upstream can have one)
+		d.ring, d.start, d.head = nil, off, off
+	}
+	d.ring = append(d.ring, b...)
+	d.head += int64(len(b))
+	if d.upWait && d.head >= d.upUntil {
+		d.upWait = false
+	}
+	if len(d.ring) > 2*ringCap {
+		cut := len(d.ring) - ringCap
+		d.ring = append([]byte(nil), d.ring[cut:]...)
+		d.start += int64(cut)
+	}
+	d.cond.Broadcast()
+}
+
 func (d *daemon) readPty() {
 	buf := make([]byte, 64<<10)
 	waited := make(chan int, 1)
 	go func() {
-		err := d.cmd.Wait()
-		code := 0
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
+		st, err := d.proc.Wait()
+		code := -1
+		if err == nil {
+			code = st.ExitCode()
 		}
 		waited <- code
 	}()
@@ -325,20 +454,27 @@ func (d *daemon) readPty() {
 	go func() {
 		for {
 			n, err := d.ptmx.Read(buf)
+			d.mu.Lock()
 			if n > 0 {
-				d.mu.Lock()
-				d.ring = append(d.ring, buf[:n]...)
-				d.head += int64(n)
-				if len(d.ring) > 2*ringCap {
-					cut := len(d.ring) - ringCap
-					d.ring = append([]byte(nil), d.ring[cut:]...)
-					d.start += int64(cut)
-				}
-				d.cond.Broadcast()
-				d.mu.Unlock()
+				d.appendOutput(d.head, buf[:n])
+			}
+			upgrading := d.upgrading
+			d.mu.Unlock()
+			if n > 0 {
 				d.touchActivity()
 			}
+			if upgrading {
+				// Hold still while the upgrade snapshots the ring: anything
+				// still unread stays in the pty for the new binary.
+				d.parked <- struct{}{}
+				<-d.resume
+				d.ptmx.SetReadDeadline(time.Time{})
+				continue
+			}
 			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					continue
+				}
 				close(eof)
 				return
 			}
@@ -356,6 +492,8 @@ func (d *daemon) readPty() {
 	log.Printf("program exited %d", code)
 }
 
+// --- clients -------------------------------------------------------------------
+
 func (d *daemon) serveConn(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReaderSize(c, 64<<10)
@@ -367,19 +505,26 @@ func (d *daemon) serveConn(c net.Conn) {
 	if err := json.Unmarshal(f.p, &h); err != nil {
 		return
 	}
-	dc := &dconn{c: c, fw: &frameWriter{w: c}, alive: true}
+	dc := &dconn{c: c, fw: &frameWriter{w: c}, alive: true, client: h.Client, viewer: h.Viewer, cols: h.Cols, rows: h.Rows}
 
 	d.mu.Lock()
-	if d.cur != nil { // newest client wins
-		d.cur.alive = false
-		d.cur.c.Close()
+	for d.upWait && !d.exited {
+		d.cond.Wait()
 	}
-	d.cur = dc
-	first := d.clients == 0
-	d.clients++
-	if h.Client != d.inClient {
-		d.inClient, d.inRecv = h.Client, 0
+	ownerHere := false
+	for o := range d.clients {
+		if o.client == d.sizeOwner {
+			ownerHere = true
+		}
 	}
+	d.clients[dc] = true
+	if !dc.viewer {
+		d.board = dc
+	}
+	first := d.attaches == 0
+	d.attaches++
+	d.inSeen[h.Client] = time.Now()
+	d.pruneInputs()
 	from := h.Resume
 	fresh := from < 0 || from > d.head
 	if fresh {
@@ -397,29 +542,44 @@ func (d *daemon) serveConn(c net.Conn) {
 	} else if from < d.start {
 		from = d.start
 	}
-	w := welcome{InAck: d.inRecv, OutStart: d.start, Head: d.head, From: from,
-		Created: first, Pid: d.cmd.Process.Pid, Exited: d.exited, Proto: 2}
-	metaNow := d.meta
+	// The Mac termling attaching afresh takes the size, as does whoever owned
+	// it coming back, or anyone when its owner is gone. A viewer just opening
+	// leaves it alone.
+	claim := h.Cols > 0 && h.Rows > 0 && ((!h.Viewer && fresh) || h.Client == d.sizeOwner || !ownerHere)
+	w := welcome{InAck: d.inRecv[h.Client], OutStart: d.start, Head: d.head, From: from,
+		Created: first, Pid: d.pid, Exited: d.exited, Proto: protoVersion}
+	metaNow, labelNow := d.meta, d.label
 	d.mu.Unlock()
-	log.Printf("client attached (resume %d, from %d, head %d)", h.Resume, from, w.Head)
+	log.Printf("client attached (%s, viewer %v, resume %d, from %d, head %d)", h.Client, h.Viewer, h.Resume, from, w.Head)
+	if claim {
+		d.setSize(h.Client, h.Cols, h.Rows)
+	}
+	d.mu.Lock()
+	w.Cols, w.Rows = d.cols, d.rows
+	d.mu.Unlock()
+	d.writeStatus()
 
 	if err := dc.fw.json(fWelcome, w); err != nil {
+		d.detach(dc)
 		return
 	}
 	if metaNow != nil {
 		dc.fw.write(fMeta, metaNow)
 	}
-	if h.Cols > 0 && h.Rows > 0 {
-		pty.Setsize(d.ptmx, &pty.Winsize{Rows: uint16(h.Rows), Cols: uint16(h.Cols)})
-		if fresh && !first {
-			// A brand-new viewer: nudge full-screen programs into a redraw.
-			go func() {
-				time.Sleep(150 * time.Millisecond)
-				pty.Setsize(d.ptmx, &pty.Winsize{Rows: uint16(h.Rows), Cols: uint16(max(h.Cols-1, 1))})
-				time.Sleep(50 * time.Millisecond)
-				pty.Setsize(d.ptmx, &pty.Winsize{Rows: uint16(h.Rows), Cols: uint16(h.Cols)})
-			}()
-		}
+	if labelNow != nil && dc.viewer {
+		dc.fw.write(fLabel, labelNow)
+	}
+	if fresh && !first {
+		// A brand-new viewer: nudge full-screen programs into a redraw.
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			d.mu.Lock()
+			cols, rows := d.cols, d.rows
+			d.mu.Unlock()
+			d.resizeBackend(max(cols-1, 1), rows)
+			time.Sleep(50 * time.Millisecond)
+			d.resizeBackend(cols, rows)
+		}()
 	}
 	go d.sendOutput(dc, from)
 
@@ -432,50 +592,184 @@ func (d *daemon) serveConn(c net.Conn) {
 		case fInput:
 			off, data := u64(f.p)
 			d.mu.Lock()
-			if off > d.inRecv { // a gap: the client resends from our ack on reconnect
+			recv := d.inRecv[dc.client]
+			if off > recv { // a gap: the client resends from our ack on reconnect
 				data = nil
-			} else if skip := d.inRecv - off; skip > 0 {
+			} else if skip := recv - off; skip > 0 {
 				if skip >= int64(len(data)) {
 					data = nil
 				} else {
 					data = data[skip:]
 				}
 			}
-			d.inRecv += int64(len(data))
-			ack := d.inRecv
+			d.inRecv[dc.client] = recv + int64(len(data))
+			ack := d.inRecv[dc.client]
+			takeSize := len(data) > 0 && dc.cols > 0 && d.sizeOwner != dc.client
 			d.mu.Unlock()
+			if takeSize { // typing here: the pty fits this terminal
+				d.setSize(dc.client, dc.cols, dc.rows)
+			}
 			if len(data) > 0 {
-				d.ptmx.Write(data)
+				d.writeInput(data)
 				d.touchActivity()
 			}
 			dc.fw.offset(fInputAck, ack, nil)
 		case fResize:
 			var sz struct{ Cols, Rows int }
 			if json.Unmarshal(f.p, &sz) == nil && sz.Cols > 0 && sz.Rows > 0 {
-				pty.Setsize(d.ptmx, &pty.Winsize{Rows: uint16(sz.Rows), Cols: uint16(sz.Cols)})
+				d.mu.Lock()
+				dc.cols, dc.rows = sz.Cols, sz.Rows
+				d.mu.Unlock()
+				d.setSize(dc.client, sz.Cols, sz.Rows)
 			}
 		case fPing:
 			dc.fw.write(fPong, f.p)
 		case fPut:
-			var m fileMsg
-			if json.Unmarshal(f.p, &m) == nil {
-				d.putFile(m)
+			if d.up != nil {
+				d.up.send(fPut, f.p)
+			} else {
+				var m fileMsg
+				if json.Unmarshal(f.p, &m) == nil {
+					d.putFile(m)
+				}
+			}
+		case fLabel:
+			if !dc.viewer {
+				d.setLabel(f.p)
 			}
 		case fKill:
-			if d.cmd.Process != nil {
-				syscall.Kill(-d.cmd.Process.Pid, syscall.SIGHUP)
+			if d.up != nil {
+				d.up.send(fKill, nil)
+			} else if d.pid > 0 {
+				syscall.Kill(-d.pid, syscall.SIGHUP)
 			}
 		}
 	}
+	d.detach(dc)
+	log.Printf("client detached (%s)", dc.client)
+}
+
+func (d *daemon) detach(dc *dconn) {
 	d.mu.Lock()
 	dc.alive = false
-	if d.cur == dc {
-		d.cur = nil
-		lastDetach = time.Now()
+	delete(d.clients, dc)
+	if d.board == dc {
+		d.board = nil
+		for o := range d.clients {
+			if !o.viewer {
+				d.board = o
+			}
+		}
+	}
+	if len(d.clients) == 0 {
+		d.lastDetach = time.Now()
 	}
 	d.cond.Broadcast()
 	d.mu.Unlock()
-	log.Printf("client detached")
+	d.writeStatus()
+}
+
+// pruneInputs forgets the input offsets of clients long gone. d.mu held.
+func (d *daemon) pruneInputs() {
+	if len(d.inSeen) <= 64 {
+		return
+	}
+	live := map[string]bool{}
+	for o := range d.clients {
+		live[o.client] = true
+	}
+	for id, at := range d.inSeen {
+		if !live[id] && time.Since(at) > 24*time.Hour {
+			delete(d.inSeen, id)
+			delete(d.inRecv, id)
+		}
+	}
+}
+
+func (d *daemon) writeInput(data []byte) {
+	if d.up != nil {
+		d.up.input(data)
+	} else {
+		d.ptmx.Write(data)
+	}
+}
+
+// setSize gives the pty client's size, making it the size's owner.
+func (d *daemon) setSize(client string, cols, rows int) {
+	d.mu.Lock()
+	d.sizeOwner = client
+	same := d.cols == cols && d.rows == rows
+	d.cols, d.rows = cols, rows
+	d.mu.Unlock()
+	if !same {
+		d.resizeBackend(cols, rows)
+		d.writeStatus()
+	}
+}
+
+func (d *daemon) resizeBackend(cols, rows int) {
+	if d.up != nil {
+		b, _ := json.Marshal(map[string]int{"cols": cols, "rows": rows})
+		d.up.send(fResize, b)
+	} else if d.ptmx != nil {
+		pty.Setsize(d.ptmx, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+	}
+}
+
+func (d *daemon) setLabel(b []byte) {
+	var l label
+	if json.Unmarshal(b, &l) != nil {
+		return
+	}
+	d.mu.Lock()
+	if bytes.Equal(d.label, b) {
+		d.mu.Unlock()
+		return
+	}
+	d.label = append([]byte(nil), b...)
+	var viewers []*dconn
+	for o := range d.clients {
+		if o.viewer {
+			viewers = append(viewers, o)
+		}
+	}
+	d.mu.Unlock()
+	writeAtomic(filepath.Join(d.dir, "label.json"), b)
+	for _, v := range viewers {
+		v.fw.write(fLabel, b)
+	}
+}
+
+func (d *daemon) setMeta(b []byte) {
+	d.mu.Lock()
+	d.meta = b
+	var all []*dconn
+	for o := range d.clients {
+		all = append(all, o)
+	}
+	d.mu.Unlock()
+	for _, o := range all {
+		o.fw.write(fMeta, b)
+	}
+}
+
+// writeStatus records who is attached and the pty's size, for `view`,
+// `windows` and `ls`.
+func (d *daemon) writeStatus() {
+	d.mu.Lock()
+	type cl struct {
+		Client string `json:"client"`
+		Viewer bool   `json:"viewer,omitempty"`
+	}
+	var cls []cl
+	for o := range d.clients {
+		cls = append(cls, cl{o.client, o.viewer})
+	}
+	st := map[string]any{"proto": protoVersion, "daemon": os.Getpid(), "cols": d.cols, "rows": d.rows,
+		"clients": cls, "size_owner": d.sizeOwner, "shim": d.up != nil, "exited": d.exited}
+	d.mu.Unlock()
+	b, _ := json.Marshal(st)
+	writeAtomic(filepath.Join(d.dir, "status.json"), b)
 }
 
 func (d *daemon) sendOutput(dc *dconn, pos int64) {
@@ -549,7 +843,7 @@ func (d *daemon) watchMeta() {
 		if exited {
 			return
 		}
-		m := scanTree(d.cmd.Process.Pid)
+		m := scanTree(d.pid)
 		if m.Pid != cwdPid || time.Since(cwdAt) > 3*time.Second {
 			cwdPid, cwd, cwdAt = m.Pid, cwdOf(m.Pid), time.Now()
 		}
@@ -562,13 +856,7 @@ func (d *daemon) watchMeta() {
 			continue
 		}
 		last = b
-		d.mu.Lock()
-		d.meta = b
-		cur := d.cur
-		d.mu.Unlock()
-		if cur != nil {
-			cur.fw.write(fMeta, b)
-		}
+		d.setMeta(b)
 	}
 }
 
@@ -616,7 +904,7 @@ func (d *daemon) takeList() []string {
 	names := []string{"notify.jsonl", "commands.jsonl"}
 	seen := map[string]bool{}
 	for _, sub := range []string{"events", "mail"} {
-		ents, _ := os.ReadDir(filepath.Join(d.coveDir, sub))
+		ents, _ := os.ReadDir(filepath.Join(d.outDir, sub))
 		for _, e := range ents {
 			// a .taking left behind by a failed send is retried too
 			if n := strings.TrimSuffix(e.Name(), ".taking"); strings.HasSuffix(n, ".jsonl") && !seen[sub+"/"+n] {
@@ -633,13 +921,13 @@ func (d *daemon) pumpCoveDir() {
 	for {
 		time.Sleep(100 * time.Millisecond)
 		d.mu.Lock()
-		cur := d.cur
+		cur := d.board
 		d.mu.Unlock()
 		if cur == nil {
-			continue // hold it until someone can deliver it
+			continue // hold it until the Mac can deliver it (viewers can't)
 		}
 		for _, rel := range d.takeList() {
-			p := filepath.Join(d.coveDir, rel)
+			p := filepath.Join(d.outDir, rel)
 			taken := p + ".taking"
 			if _, err := os.Stat(taken); err != nil {
 				if os.Rename(p, taken) != nil {

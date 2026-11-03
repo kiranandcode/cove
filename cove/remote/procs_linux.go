@@ -76,3 +76,21 @@ const terminfoSys = ""
 // keepAwake is a no-op: a Linux box doesn't sleep under a live session (the
 // devbox's idle-stop timer counts cove-remote sessions as activity).
 func keepAwake(pid int) {}
+
+// procArgs is a process's argv.
+func procArgs(pid int) ([]string, error) {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(string(bytes.TrimRight(raw, "\x00")), "\x00"), nil
+}
+
+// procExe is the binary a process runs ("" if unknown).
+func procExe(pid int) string {
+	p, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(p, " (deleted)")
+}

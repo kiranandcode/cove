@@ -22,16 +22,34 @@ import (
 
 // argv returns a process's command line, or its short name if that's hidden.
 func argv(pid int, comm string) string {
+	args, err := procArgs(pid)
+	if err != nil {
+		return comm
+	}
+	return strings.Join(args, " ")
+}
+
+// procExe is the binary a process runs ("" if unknown).
+func procExe(pid int) string {
+	var buf [C.PROC_PIDPATHINFO_MAXSIZE]C.char
+	if C.proc_pidpath(C.int(pid), unsafe.Pointer(&buf[0]), C.uint32_t(len(buf))) <= 0 {
+		return ""
+	}
+	return C.GoString(&buf[0])
+}
+
+// procArgs is a process's argv.
+func procArgs(pid int) ([]string, error) {
 	raw, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil || len(raw) < 4 {
-		return comm
+		return nil, fmt.Errorf("procargs %d: %v", pid, err)
 	}
 	argc := int(*(*int32)(unsafe.Pointer(&raw[0])))
 	rest := raw[4:]
 	// skip the exec path and its NUL padding
 	i := bytes.IndexByte(rest, 0)
 	if i < 0 {
-		return comm
+		return nil, fmt.Errorf("procargs %d: no exec path", pid)
 	}
 	rest = rest[i:]
 	for len(rest) > 0 && rest[0] == 0 {
@@ -49,7 +67,7 @@ func argv(pid int, comm string) string {
 		}
 		rest = rest[j+1:]
 	}
-	return strings.Join(args, " ")
+	return args, nil
 }
 
 // procTable maps each pid to its children and its short name.

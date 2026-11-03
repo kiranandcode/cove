@@ -3,6 +3,9 @@
 //	cove-remote attach HOST [-- command]   run in a termling (local)
 //	cove-remote ls HOST                    list the sessions on HOST
 //	cove-remote kill HOST SESSION          end a session on HOST
+//	cove-remote upgrade HOST [--shim S]    re-exec HOST's daemons in place (new binary)
+//	cove-remote view [SESSION]             on the host: show a session here too
+//	cove-remote windows                    on a niri host: a kitty window per session
 //	cove-remote bridge | serve             the remote halves (ssh runs these)
 //
 // See cove/skills/cove-remote/SKILL.md.
@@ -11,7 +14,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,8 +34,16 @@ func main() {
 		if len(os.Args) < 3 {
 			usage()
 		}
-		err = runServe(os.Args[2])
-	case "ls", "kill":
+		err = runServe(os.Args[2:])
+	case "version":
+		runVersion()
+	case "view":
+		err = runView(os.Args[2:])
+	case "windows":
+		err = runWindows(os.Args[2:])
+	case "local-upgrade":
+		err = localUpgrade(os.Args[2:])
+	case "ls", "kill", "upgrade":
 		if len(os.Args) < 3 {
 			usage()
 		}
@@ -43,7 +53,7 @@ func main() {
 			rest += " " + shellQuote(a)
 		}
 		run := func() error {
-			cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", os.Args[2],
+			cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "AddressFamily=inet", os.Args[2],
 				shellQuote(self)+" local-"+os.Args[1]+rest)
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			return cmd.Run()
@@ -75,7 +85,10 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   cove-remote attach [flags] HOST [-- command...]
   cove-remote ls HOST
-  cove-remote kill HOST SESSION`)
+  cove-remote kill HOST SESSION
+  cove-remote upgrade HOST [--shim SESSION]...
+  cove-remote view [--replay BYTES] [SESSION]      (on the host)
+  cove-remote windows [--from LABEL]               (on a niri host)`)
 	os.Exit(2)
 }
 
@@ -93,18 +106,26 @@ func localLs() error {
 		if err != nil || json.Unmarshal(b, &info) != nil {
 			continue
 		}
+		// Don't dial the socket: an old daemon would drop its client for us.
 		state := "running"
-		if c, err := net.Dial("unix", filepath.Join(filepath.Dir(p), "sock")); err != nil {
+		dpid, proto, shim := sessionDaemon(info.Session)
+		if !alive(dpid) {
 			state = "dead"
-		} else {
-			c.Close()
+		} else if shim {
+			state = "shimmed"
+		} else if proto < 3 {
+			state = "old"
 		}
 		m := scanTree(info.Pid)
 		cwd := cwdOf(m.Pid)
 		if cwd == "" {
 			cwd = info.Cwd
 		}
-		fmt.Printf("%-22s %-8s %-8s %s  %s\n", info.Session, state, m.Agent, cwd, info.Cmd)
+		name := sessionLabel(info.Session).Name
+		if name == "" {
+			name = "-"
+		}
+		fmt.Printf("%-22s %-8s %-8s %-24s %s  %s\n", info.Session, state, m.Agent, name, cwd, info.Cmd)
 	}
 	return nil
 }

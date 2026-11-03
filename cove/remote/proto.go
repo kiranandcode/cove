@@ -32,7 +32,14 @@ const (
 	fExit     = 11 // S→C json {code}: the session's program ended
 	fInputAck = 12 // S→C u64 input bytes received so far
 	fKill     = 13 // C→S end the session (SIGHUP its process group)
+	fLabel    = 14 // C→S json label (the Mac termling's name; closed when it closes); S→C to viewers
 )
+
+// protoVersion is what a daemon says in its welcome and info.json. 3: several
+// clients at once (viewers), labels, in-place upgrades. A daemon older than 3
+// lets only one client in (a new one kicks the old), so a viewer must never
+// connect to one.
+const protoVersion = 3
 
 const maxFrame = 16 << 20
 
@@ -49,7 +56,18 @@ type hello struct {
 	Cwd     string            `json:"cwd,omitempty"`
 	Cmd     string            `json:"cmd,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
-	Replay  int64             `json:"replay"` // on a fresh attach, how much history to replay
+	Replay  int64             `json:"replay"`           // on a fresh attach, how much history to replay
+	Viewer  bool              `json:"viewer,omitempty"` // a host-side view: no cove-dir mirror
+}
+
+// label is what the Mac's Cove calls the termling, so the host can show the
+// same nameplate. Closed means the Mac termling was closed (detached).
+type label struct {
+	Name   string `json:"name"`
+	From   string `json:"from"`
+	Closed bool   `json:"closed,omitempty"`
+	Agent  string `json:"agent,omitempty"`
+	Cwd    string `json:"cwd,omitempty"`
 }
 
 type welcome struct {
@@ -60,7 +78,9 @@ type welcome struct {
 	Created  bool  `json:"created"`   // the daemon was started for this hello
 	Pid      int   `json:"pid"`
 	Exited   bool  `json:"exited"`
-	Proto    int   `json:"proto"` // 2+: fPut data may be gzipped
+	Proto    int   `json:"proto"` // 2+: fPut data may be gzipped; 3+: several clients
+	Cols     int   `json:"cols,omitempty"`
+	Rows     int   `json:"rows,omitempty"`
 }
 
 type meta struct {
