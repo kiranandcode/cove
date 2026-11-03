@@ -5,7 +5,12 @@ package main
 //
 //	# host   setting  value
 //	aws-dev  wake     ~/Documents/code/aws-devbox/bin/aws-dev-wake
+//	vibux    bin      /home/kirancodes/.local/bin/cove-remote
 //
+// `bin` is where cove-remote lives on that host, for a host whose home is
+// not at the Mac's path (a Linux box without /Users and without root to make
+// it); install-linux.sh HOST DEST puts it there. Without it, the remote path
+// is this binary's own path.
 // A host's wake command runs (through sh) when ssh can't reach the host at
 // all, then the connection is retried. It should start the machine and return
 // once `ssh HOST true` works; a non-zero exit means it couldn't. It gets
@@ -80,4 +85,21 @@ func (e unreachableError) Unwrap() error { return e.err }
 func sshFailed(err error) bool {
 	var ee *exec.ExitError
 	return errors.As(err, &ee) && ee.ExitCode() == 255
+}
+
+// remoteBinFor is the cove-remote path to run on host: its `bin` setting,
+// else the same path as this binary.
+func remoteBinFor(host string) string {
+	if s := hostSetting(host, "bin"); s != "" {
+		if strings.HasPrefix(s, "~/") {
+			s = "$HOME/" + s[2:]
+		}
+		return s
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "cove-remote"
+	}
+	exe, _ = filepath.EvalSymlinks(exe)
+	return exe
 }

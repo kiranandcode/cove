@@ -3,11 +3,16 @@
 # this checkout's bin/cove-remote (the path the Mac's attach runs over ssh).
 #
 #   cove/remote/install-linux.sh aws-dev
+#   cove/remote/install-linux.sh vibux /home/kirancodes/.local/bin/cove-remote
+#
+# A second argument is the path on the host, for a host whose home is not at
+# the Mac's path; it is then recorded as the host's `bin` setting in
+# ~/.config/cove-remote/hosts so attach, ls and kill run it there.
 #
 # Also installs kitty's terminfo as ~/.terminfo/x/xterm-kitty on the host, in
 # case the host has no kitty checkout next to the binary.
 set -eu
-host=${1:?usage: install-linux.sh HOST}
+host=${1:?usage: install-linux.sh HOST [DEST]}
 here=$(cd "$(dirname "$0")" && pwd -P)
 bindir=$(cd "$here/../bin" && pwd -P)
 case $(ssh -o BatchMode=yes "$host" uname -m) in
@@ -17,8 +22,16 @@ aarch64 | arm64) arch=arm64 ;;
 esac
 out="$bindir/cove-remote-linux-$arch"
 (cd "$here" && GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -o "$out" .)
-dest="$bindir/cove-remote"
-ssh -o BatchMode=yes "$host" "mkdir -p '$bindir' ~/.terminfo/x"
+dest=${2:-$bindir/cove-remote}
+destdir=$(dirname "$dest")
+ssh -o BatchMode=yes "$host" "mkdir -p '$destdir' ~/.terminfo/x"
+if [ -n "${2:-}" ]; then
+  hosts=~/.config/cove-remote/hosts
+  mkdir -p "$(dirname "$hosts")"; touch "$hosts"
+  grep -v -E "^$host[[:space:]]+bin[[:space:]]" "$hosts" > "$hosts.new" || true
+  printf '%s  bin  %s\n' "$host" "$dest" >> "$hosts.new"
+  mv -f "$hosts.new" "$hosts"
+fi
 # Replace by rename: running session daemons keep their old binary.
 scp -q "$out" "$host:$dest.new"
 scp -q "$here/../../terminfo/x/xterm-kitty" "$host:.terminfo/x/xterm-kitty"

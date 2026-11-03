@@ -37,8 +37,7 @@ func main() {
 		if len(os.Args) < 3 {
 			usage()
 		}
-		self, _ := os.Executable()
-		self, _ = filepath.EvalSymlinks(self)
+		self := remoteBinFor(os.Args[2])
 		rest := ""
 		for _, a := range os.Args[3:] {
 			rest += " " + shellQuote(a)

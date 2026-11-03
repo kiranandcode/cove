@@ -107,11 +107,7 @@ func runAttach(args []string) error {
 	}
 	c := &client{host: fs.Arg(0), outOff: -1, exitCode: make(chan int, 1), wake: make(chan struct{}, 1)}
 	if c.remoteBin = *remoteBin; c.remoteBin == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		c.remoteBin, _ = filepath.EvalSymlinks(exe)
+		c.remoteBin = remoteBinFor(c.host)
 	}
 	sess := *session
 	if sess == "" {
