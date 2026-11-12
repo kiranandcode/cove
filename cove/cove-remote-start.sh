@@ -7,6 +7,11 @@
 set -uo pipefail
 
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The autopilot watcher (cove-autopilot.py): opens a termling for each agent the
+# devbox's autopilot starts. One instance (it holds a lock), so starting it on
+# every launch is safe; like the relay it needs only kitty, not Godot.
+nohup python3 "$APP/cove-autopilot.py" >>/tmp/cove-autopilot.log 2>&1 &
 if ! command -v wwid >/dev/null 2>&1; then
     echo "cove: wwid not installed — remote termlings off (build what-was-I-doing)" >&2
     exit 0

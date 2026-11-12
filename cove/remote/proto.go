@@ -58,6 +58,7 @@ type hello struct {
 	Env     map[string]string `json:"env,omitempty"`
 	Replay  int64             `json:"replay"`           // on a fresh attach, how much history to replay
 	Viewer  bool              `json:"viewer,omitempty"` // a host-side view: no cove-dir mirror
+	Name    string            `json:"name,omitempty"`   // `start`: the session's name until the Mac labels it
 }
 
 // label is what the Mac's Cove calls the termling, so the host can show the

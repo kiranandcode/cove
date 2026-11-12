@@ -114,6 +114,8 @@ const HANDOFF_EDGE_PX := 26.0  # drag a lifted termling this close to a window e
 var _evt_accum := 0.0          # pump cadence for kitty's events.jsonl
 var _pending_place := {}       # term_id -> world pos for a termling adopted at the cursor
 var _spawn_place := {}         # kitty pane id -> {zone, pos, name}: an agent's spawn, placed on arrival
+var _quiet_ids := {}           # term_id -> true: a quiet spawn (autopilot) never takes focus by arriving
+var _autofocused := -1         # term_id that got focus only by arriving while nothing had it
 var _ground: Node2D            # the checkerboard floor (a screenshot widens what it paints)
 var _shooting := false         # a board screenshot is rendering
 var _land_queue: Array = []    # world positions for the next landed handoff drops
@@ -691,8 +693,9 @@ func _add_group(id: int) -> void:
 	if _fit_pending.has(id):
 		_set_focus(id)
 		_tracking_id = id   # glue the camera to the new termling
-	elif _focused_id == -1:
+	elif _focused_id == -1 and not _quiet_ids.has(id):
 		_set_focus(id, false)
+		_autofocused = id
 
 
 # Is term-<id>.rgba a Vibefox page critter (header flag 0x10000)? Read before the
@@ -712,6 +715,7 @@ func _remove_group(id: int) -> void:
 		_groups[id].queue_free()
 		_groups.erase(id)
 	_page_meta.erase(id)
+	_quiet_ids.erase(id)
 	_zone_of.erase(id)
 	_quick_ask.erase(id)
 	_attention.remove(id)
@@ -992,6 +996,7 @@ func _close_origin(id: int) -> void:
 # dismiss: this is you attending to it, so its notification goes. Focus that
 # isn't you (a ping taking the camera, a drag, restoring after a reload) keeps it.
 func _set_focus(id: int, dismiss := true) -> void:
+	_autofocused = -1
 	if dismiss and id != -1 and not _hist_nav:
 		if _hist_last != -1 and _hist_last != id:
 			_hist_back.erase(_hist_last)
@@ -2939,6 +2944,12 @@ func _apply_spawn_places() -> void:
 		if want == null:
 			continue
 		_spawn_place.erase(g.terminal.pane_id)
+		if want.get("quiet", false):
+			# Opened for the user to find later (the autopilot watcher): it
+			# doesn't take the keyboard, even if it showed up before this did.
+			_quiet_ids[id] = true
+			if _focused_id == id and _autofocused == id:
+				_bd_unfocus_termling()
 		if str(want["name"]) != "":
 			_names[id] = str(want["name"])
 			g.terminal.set_custom_name(str(want["name"]))
@@ -3089,7 +3100,8 @@ func _exec_command(c: Dictionary) -> String:
 			if pane <= 0:
 				return "spawn_place needs the new window's pane id"
 			_spawn_place[pane] = {"zone": str(c.get("zone", "")), "pos": c.get("pos", null),
-				"name": str(c.get("name", "")), "t": Time.get_ticks_msec()}
+				"name": str(c.get("name", "")), "quiet": bool(c.get("quiet", false)),
+				"t": Time.get_ticks_msec()}
 			_apply_spawn_places()
 		"place":
 			# Move a termling an agent spawned into a frame (or to a point). The MCP

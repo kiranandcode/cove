@@ -1,6 +1,7 @@
 // cove-remote: live terminals on another machine (a Mac or Linux) that feel local.
 //
 //	cove-remote attach HOST [-- command]   run in a termling (local)
+//	cove-remote start --session S -- cmd   on the host: a session with no client yet
 //	cove-remote ls HOST                    list the sessions on HOST
 //	cove-remote kill HOST SESSION          end a session on HOST
 //	cove-remote upgrade HOST [--shim S]    re-exec HOST's daemons in place (new binary)
@@ -30,6 +31,8 @@ func main() {
 		err = runAttach(os.Args[2:])
 	case "bridge":
 		err = runBridge()
+	case "start":
+		err = runStart(os.Args[2:])
 	case "serve":
 		if len(os.Args) < 3 {
 			usage()
@@ -84,6 +87,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   cove-remote attach [flags] HOST [-- command...]
+  cove-remote start --session NAME [--name TITLE] [--cwd DIR] [-- command...]   (on the host)
   cove-remote ls HOST
   cove-remote kill HOST SESSION
   cove-remote upgrade HOST [--shim SESSION]...

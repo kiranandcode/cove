@@ -111,8 +111,12 @@ type tclient struct {
 }
 
 func newClient(t *testing.T, dir, id string, viewer bool, cols, rows int) *tclient {
+	return newClientFor(t, dir, "t1", id, viewer, cols, rows)
+}
+
+func newClientFor(t *testing.T, dir, sess, id string, viewer bool, cols, rows int) *tclient {
 	c := &tclient{t: t, sock: filepath.Join(dir, "sock"), outOff: -1, from: -1,
-		h: hello{Session: "t1", Client: id, Resume: -1, Cols: cols, Rows: rows, Viewer: viewer, Replay: 1 << 20}}
+		h: hello{Session: sess, Client: id, Resume: -1, Cols: cols, Rows: rows, Viewer: viewer, Replay: 1 << 20}}
 	ready := make(chan struct{})
 	go c.loop(ready)
 	select {

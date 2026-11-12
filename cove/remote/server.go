@@ -235,6 +235,9 @@ func runServe(args []string) error {
 	}
 	d.created = time.Now().Unix()
 	log.Printf("session %s: pid %d, cmd %q, cwd %q", h.Session, d.pid, h.Cmd, h.Cwd)
+	if h.Name != "" {
+		d.setLabel(startLabel(h.Name))
+	}
 	d.writeInfo()
 	d.touchActivity()
 	if os.Getenv("COVE_REMOTE_NO_CAFFEINATE") == "" {
