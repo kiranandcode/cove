@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -129,7 +130,9 @@ func localLs() error {
 		if name == "" {
 			name = "-"
 		}
-		fmt.Printf("%-22s %-8s %-8s %-24s %s  %s\n", info.Session, state, m.Agent, name, cwd, info.Cmd)
+		// One line per session: an agent's prompt can span many.
+		cmd := strings.Join(strings.Fields(info.Cmd), " ")
+		fmt.Printf("%-22s %-8s %-8s %-24s %s  %s\n", info.Session, state, m.Agent, name, cwd, cmd)
 	}
 	return nil
 }
