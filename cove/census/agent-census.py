@@ -24,6 +24,8 @@ census if that fails.
     agent-census.py --dry-run     build it, post nothing, wake nothing (with
                                   --wakes JSON|@FILE: show how those orders would go)
     agent-census.py --no-wake     post, but only say how the returned wakes would go
+    agent-census.py --full        send every session (else: changed + open ones;
+                                  a full resend happens once a day anyway)
     agent-census.py --loop SECS   run forever, every SECS seconds
 
 Contract: see cove/census/README.md. Files are read incrementally (an offset and
@@ -37,6 +39,7 @@ AGENT_CENSUS_STATE (state dir), COVE_KITTEN, COVE_KITTY_SOCKET, COVE_REMOTE.
 """
 import base64
 import fcntl
+import hashlib
 import glob
 import json
 import os
@@ -61,6 +64,8 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.expanduser(os.environ.get("AGENT_CENSUS_STATE", "~/.local/state/agent-census"))
 CACHE = os.path.join(STATE_DIR, "cache.json")
 PENDING = os.path.join(STATE_DIR, "wake-results.json")
+SENT = os.path.join(STATE_DIR, "sent.json")   # per-session hashes of the last census the dashboard took
+FULL_EVERY = 86400   # resend everything this often
 BASE_URL = os.environ.get("AGENTS_DASHBOARD_URL", "https://dashboard.kirancodes.me").rstrip("/")
 ENV_FILE = os.path.join(HOME, ".config", "skills-sync", "env")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
@@ -235,7 +240,7 @@ def add_usage(agg, t, model, inp, out, cr, cc):
 
 def new_agg():
     return {"sid": None, "cwd": None, "title": None, "started": None, "last": None,
-            "prompt": None, "model": None, "limit": None, "usage": {}}
+            "prompt": None, "model": None, "limit": None, "usage": {}, "headless": None}
 
 
 def touch(agg, t):
@@ -328,6 +333,9 @@ def claude_file(path, ent, main):
         typ = d.get("type")
         if typ not in ("assistant", "user"):
             continue
+        if main and agg.get("headless") is None and d.get("entrypoint"):
+            # claude -p and the Agent SDK: "sdk-cli", "sdk-py", "sdk-ts"
+            agg["headless"] = str(d["entrypoint"]).startswith("sdk")
         t = parse_ts(d.get("timestamp"))
         msg = d.get("message") or {}
         if typ == "assistant":
@@ -496,6 +504,7 @@ def codex_file(path, ent):
             ent["root"] = not p.get("parent_thread_id") and (p.get("session_id") in (None, p.get("id")))
             if ent["root"]:
                 agg["cwd"] = p.get("cwd")
+                agg["headless"] = p.get("originator") == "codex_exec" or p.get("source") == "exec"
                 touch(agg, parse_ts(p.get("timestamp")) or t)
             continue
         root = ent.get("root", True)
@@ -1055,8 +1064,46 @@ def build(cache, now=None):
             "limit_resets_at": rfc3339(lim.get("resets")) if lim else None,
             "live": bool(lv and lv.get("term")), "model": a.get("model"), "usage": usage,
         })
+    sessions = collapse_headless(sessions, [(tool, sid) for (tool, sid), a in found.items() if a.get("headless")])
     sessions.sort(key=lambda s: s["last_active_at"] or "", reverse=True)
     return {"host": host, "accounts": accounts(), "sessions": sessions}, live, procs
+
+
+def collapse_headless(sessions, headless):
+    """claude -p / SDK (and codex exec) sessions, which nobody can type into, folded
+    into one synthetic closed session per (project, tool): their usage counts, their
+    hundreds of one-shot ids don't."""
+    hl = set(headless)
+    out, groups = [], {}
+    for s in sessions:
+        if (s["tool"], s["session_id"]) not in hl or s["live"]:
+            out.append(s)
+            continue
+        g = groups.get((s["project_key"], s["tool"]))
+        if g is None:
+            g = groups[(s["project_key"], s["tool"])] = dict(
+                s, session_id="sdk:" + hashlib.sha1(s["project_key"].encode()).hexdigest()[:12],
+                state="closed", live=False, limit_kind=None, limit_resets_at=None, last_user_prompt_at=None,
+                usage={}, n=0, models={})
+            g["cwd"] = s["cwd"]
+        g["n"] += 1
+        for f, pick in (("started_at", min), ("last_active_at", max)):
+            vals = [v for v in (g[f], s[f]) if v]
+            g[f] = pick(vals) if vals else None
+        if s["model"]:
+            g["models"][s["model"]] = g["models"].get(s["model"], 0) + 1
+        for u in s["usage"]:
+            b = g["usage"].setdefault(u["hour"], {"hour": u["hour"], "units": 0.0, "input": 0, "output": 0,
+                                                   "cache_read": 0, "cache_creation": 0})
+            for k in ("units", "input", "output", "cache_read", "cache_creation"):
+                b[k] += u[k]
+    for g in groups.values():
+        g["title"] = "headless runs (%d session%s)" % (g["n"], "" if g["n"] == 1 else "s")
+        g["model"] = max(g["models"], key=g["models"].get) if g["models"] else None
+        g["usage"] = [dict(b, units=round(b["units"], 1)) for _, b in sorted(g["usage"].items())]
+        del g["n"], g["models"]
+        out.append(g)
+    return out
 
 
 # --- cache ----------------------------------------------------------------------------
@@ -1079,8 +1126,8 @@ def save_json(path, obj):
 
 def load_cache():
     c = load_json(CACHE, {})
-    if c.get("version") != 1:
-        c = {"version": 1}
+    if c.get("version") != 2:   # 2: aggregates carry "headless"
+        c = {"version": 2}
     return c
 
 
@@ -1278,6 +1325,23 @@ def wake(order, live, dry):
 
 # --- one run -------------------------------------------------------------------------
 
+def session_hash(s):
+    return hashlib.sha1(json.dumps(s, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def select_changed(sessions, old, full):
+    """(new hash map, sessions to send): those changed since the last census the
+    dashboard took, plus every live / working / idle one (the dashboard closes
+    sessions it saw open that a census leaves out); all of them when full."""
+    hashes, out = {}, []
+    for s in sessions:
+        k = "%s/%s" % (s["tool"], s["session_id"])
+        h = hashes[k] = session_hash(s)
+        if full or old.get(k) != h or s["live"] or s["state"] in ("working", "idle"):
+            out.append(s)
+    return hashes, out
+
+
 def summary(body):
     """A human digest: projects with session states, then totals."""
     by = {}
@@ -1324,8 +1388,12 @@ def once(args):
         return
     pending = load_json(PENDING, [])
     if args.dry_run:
-        log("dry run: %d sessions (%.1f s); not posted; %d wake results pending"
-            % (len(body["sessions"]), took, len(pending)))
+        sent = load_json(SENT, {})
+        full = args.full or time.time() - sent.get("full_at", 0) >= FULL_EVERY
+        _, delta = select_changed(body["sessions"], sent.get("hashes", {}), full)
+        log("dry run: %d sessions, %d would be sent%s (%d bytes) (%.1f s); not posted; %d wake results pending"
+            % (len(body["sessions"]), len(delta), " (full)" if full else "",
+               len(json.dumps(dict(body, sessions=delta), separators=(",", ":"))), took, len(pending)))
         orders = []
         if args.wakes:
             src = args.wakes
@@ -1336,6 +1404,10 @@ def once(args):
         for o in orders:
             wake(o, live, True)
         return
+    sent = load_json(SENT, {})
+    full = args.full or time.time() - sent.get("full_at", 0) >= FULL_EVERY
+    hashes, delta = select_changed(body["sessions"], sent.get("hashes", {}), full)
+    body["sessions"] = delta
     body["wake_results"] = pending
     try:
         ans = post(body)
@@ -1344,6 +1416,8 @@ def once(args):
         save_json(CACHE, cache)
         return
     trouble(cache, None)
+    # Only a census the dashboard took moves the baseline.
+    save_json(SENT, {"hashes": hashes, "full_at": time.time() if full else sent.get("full_at", 0)})
     if pending:
         save_json(PENDING, [])
     results = []
@@ -1372,6 +1446,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="post nothing, wake nothing")
     ap.add_argument("--wakes", help="with --dry-run: wake orders (JSON, or @FILE) to plan")
     ap.add_argument("--no-wake", action="store_true", help="post, but only describe the wakes returned")
+    ap.add_argument("--full", action="store_true", help="send every session, not just the changed and open ones")
     ap.add_argument("--loop", type=float, metavar="SECONDS", help="run every SECONDS")
     args = ap.parse_args()
     if not args.loop:

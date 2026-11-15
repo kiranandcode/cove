@@ -24,7 +24,8 @@ projects to wrap up. No model calls, no API keys; stdlib Python.
 cove/census/agent-census.py --summary     # projects and states, posts nothing
 cove/census/agent-census.py --print       # the census JSON, posts nothing
 cove/census/agent-census.py --dry-run --wakes '[{"id":1,"tool":"claude","session_id":"..."}]'
-cove/census/agent-census.py               # one run: post, then wake
+cove/census/agent-census.py               # one run: post (changed + open sessions), then wake
+cove/census/agent-census.py --full        # the same, every session
 cove/census/install-macos.sh              # launchd, every 5 min, /tmp/agent-census.log
 sh census/install-linux.sh                # on a Linux host: systemd --user timer
 cove/census/hook-snippet.sh               # the settings.json / config.toml lines for the hook
@@ -47,8 +48,17 @@ and 0.2 for Haiku), its first prompt as a title, and its state:
 - `live`: that process runs in a terminal the census can type into.
 
 Subagent transcripts and Codex child threads (guardian reviews) count toward
-their parent session's usage. `claude -p` / SDK sessions (entrypoint `sdk-cli`)
-are reported too: they spend the same allowance, but are never `live`.
+their parent session's usage. Headless runs (`claude -p` and the Agent SDK,
+entrypoint `sdk-*`; `codex exec`) spend the same allowance but can't be typed
+into, and there are hundreds of them: each project's are folded into one
+synthetic closed session per tool, `session_id` `sdk:<sha1(project_key)[:12]>`,
+titled "headless runs (N sessions)", with their usage summed per hour.
+
+A census carries only the sessions that changed since the last one the dashboard
+took (a hash per session in `~/.local/state/agent-census/sent.json`) plus every
+live, working or idle one; the dashboard closes an open session a census leaves
+out. Everything is resent once a day, or with `--full`. On this Mac that is
+about 70 sessions / 70 KB every 5 minutes, and 153 sessions / 145 KB in full.
 
 ## Finding and waking a session
 
