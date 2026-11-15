@@ -6,6 +6,7 @@
 //	cove-remote kill HOST SESSION          end a session on HOST
 //	cove-remote upgrade HOST [--shim S]    re-exec HOST's daemons in place (new binary)
 //	cove-remote view [SESSION]             on the host: show a session here too
+//	cove-remote local-send SESSION TEXT    on the host: type TEXT + Enter into a session
 //	cove-remote windows                    on a niri host: a kitty window per session
 //	cove-remote bridge | serve             the remote halves (ssh runs these)
 //
@@ -71,6 +72,8 @@ func main() {
 		}
 	case "local-ls":
 		err = localLs()
+	case "local-send":
+		err = runLocalSend(os.Args[2:])
 	case "local-kill":
 		if len(os.Args) < 3 {
 			usage()
@@ -93,6 +96,7 @@ func usage() {
   cove-remote kill HOST SESSION
   cove-remote upgrade HOST [--shim SESSION]...
   cove-remote view [--replay BYTES] [SESSION]      (on the host)
+  cove-remote local-send [--pause D] SESSION TEXT  (on the host: TEXT, then Enter)
   cove-remote windows [--from LABEL]               (on a niri host)`)
 	os.Exit(2)
 }
