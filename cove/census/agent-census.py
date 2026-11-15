@@ -276,14 +276,21 @@ def read_new(path, ent):
     off = ent.get("off", 0)
     if st.st_size == off:
         return [], reset
+    return _stream_lines(path, ent, off, st.st_size), reset
+
+
+def _stream_lines(path, ent, off, size):
+    """The complete lines in path between off and size, one at a time, so a
+    250 MB transcript is never held whole; ent['off'] advances past each."""
     with open(path, "rb") as f:
         f.seek(off)
-        data = f.read()
-    end = data.rfind(b"\n")
-    if end < 0:
-        return [], reset
-    ent["off"] = off + end + 1
-    return data[:end].split(b"\n"), reset
+        while off < size:
+            line = f.readline(size - off)
+            if not line.endswith(b"\n"):
+                return   # a line still being written: next run
+            off += len(line)
+            ent["off"] = off
+            yield line[:-1]
 
 
 # --- Claude ---------------------------------------------------------------------------
