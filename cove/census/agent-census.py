@@ -1455,6 +1455,13 @@ def main():
     if not args.loop:
         once(args)
         return
+    # One loop per machine: the Cove starts one on every launch.
+    os.makedirs(STATE_DIR, exist_ok=True)
+    loop_lock = open(os.path.join(STATE_DIR, "loop.lock"), "w")
+    try:
+        fcntl.flock(loop_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
     while True:
         try:
             once(args)

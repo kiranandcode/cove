@@ -16,5 +16,6 @@ done
 # An intended full stop: nothing for cove-recover.py to bring back next start.
 pkill -f 'cove-recover.py watch' 2>/dev/null || true
 pkill -f 'cove-autopilot.py' 2>/dev/null || true
+pkill -f 'census/agent-census.py --loop' 2>/dev/null || true
 python3 "$(dirname "$0")/cove-recover.py" snapshot --clear 2>/dev/null || true
 echo "Cove stopped."

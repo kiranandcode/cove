@@ -12,6 +12,10 @@ APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # devbox's autopilot starts. One instance (it holds a lock), so starting it on
 # every launch is safe; like the relay it needs only kitty, not Godot.
 nohup python3 "$APP/cove-autopilot.py" >>/tmp/cove-autopilot.log 2>&1 &
+# The agent census (census/agent-census.py): reports this Mac's agent sessions to
+# the dashboard every 5 min and types re-wakes into termlings. Started here, not by
+# launchd, because launchd jobs can't read ~/Documents. One instance (loop lock).
+nohup python3 "$APP/census/agent-census.py" --loop 300 >>/tmp/agent-census.log 2>&1 &
 if ! command -v wwid >/dev/null 2>&1; then
     echo "cove: wwid not installed — remote termlings off (build what-was-I-doing)" >&2
     exit 0
