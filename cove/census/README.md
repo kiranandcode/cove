@@ -56,8 +56,9 @@ titled "headless runs (N sessions)", with their usage summed per hour.
 
 A census carries only the sessions that changed since the last one the dashboard
 took (a hash per session in `~/.local/state/agent-census/sent.json`) plus every
-live, working or idle one; the dashboard closes an open session a census leaves
-out. Everything is resent once a day, or with `--full`. On this Mac that is
+live, working or idle one, and says so with `"live_complete": true`: the
+dashboard closes an open session a census leaves out, even when the list is
+empty. (The wake-results-only POST right after a wake has no such flag.) Everything is resent once a day, or with `--full`. On this Mac that is
 about 70 sessions / 70 KB every 5 minutes, and 153 sessions / 145 KB in full.
 
 ## Finding and waking a session

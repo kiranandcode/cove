@@ -1408,6 +1408,9 @@ def once(args):
     full = args.full or time.time() - sent.get("full_at", 0) >= FULL_EVERY
     hashes, delta = select_changed(body["sessions"], sent.get("hashes", {}), full)
     body["sessions"] = delta
+    # Every live/working/idle session is in it, so the dashboard may close the open
+    # ones it doesn't list (even when the list is empty). Not on wake-results posts.
+    body["live_complete"] = True
     body["wake_results"] = pending
     try:
         ans = post(body)
