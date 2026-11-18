@@ -16,7 +16,7 @@ name, position and frame by itself; typing `claude --resume <id>` there puts the
 agent back into the conversation it was in.
 
   cove-recover.py list [--since HOURS] [--all]   what would come back
-  cove-recover.py restore [--since HOURS] [--only cove-1,cove-2] [--dry-run]
+  cove-recover.py restore [--since HOURS] [--only cove-1,cove-2] [--dry-run] [--preboot]
   cove-recover.py snapshot [--clear]     write live.json now (--clear: an intended full stop)
   cove-recover.py watch [--restore]      snapshot every 30 s while the Cove runs; with
                                          --restore, first bring back what a reboot killed
@@ -29,6 +29,10 @@ STATE = os.path.expanduser("~/.local/state/cove")
 LAYOUT = os.path.expanduser("~/Library/Application Support/Godot/app_userdata/Cove/cove-layout.json")
 PROJECTS = os.path.expanduser("~/.claude/projects")
 TAG = re.compile(r"Cove termling \(session (cove-\d+)\)")
+LIVE = os.path.join(STATE, "live.json")
+# The last snapshot from before a reboot, set aside by the first snapshot after it
+# (`list/restore --preboot` read it) so a missed auto-restore can still be done by hand.
+PREBOOT = os.path.join(STATE, "live-preboot.json")
 SOCK = os.environ.get("COVE_KITTY_SOCKET", "unix:/tmp/cove-kitty")
 KITTEN = os.path.join(HERE, "..", "kitty", "launcher", "kitty.app", "Contents", "MacOS", "kitten")
 
@@ -39,6 +43,15 @@ def _json(path, default):
             return json.load(f)
     except (OSError, ValueError):
         return default
+
+
+def _boot_time():
+    """This boot's start (kern.boottime seconds), or 0 if unknown."""
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+        return int(re.search(r"sec = (\d+)", out).group(1))
+    except (OSError, subprocess.TimeoutExpired, AttributeError):
+        return 0
 
 
 def _ts(s):
@@ -104,7 +117,7 @@ def manifest(since):
                                    title=(old or {}).get("title", ""), ended=(old or {}).get("ended", False))
     layout = _json(LAYOUT, {}).get("by_session", {})
     lineage = _json(os.path.join(STATE, "lineage.json"), {})
-    live = _json(os.path.join(STATE, "live.json"), {})
+    live = _json(LIVE, {})
     live_set = set(live.get("sessions", []))
     rows = []
     for sess, a in found.items():
@@ -171,10 +184,22 @@ def show(rows):
 
 def restore(rows, dry):
     have = running_sessions()
-    asleep = _json(os.path.join(STATE, "live.json"), {}).get("asleep", {})
+    asleep = _json(LIVE, {}).get("asleep", {})
+    # One conversation, one termling: a resumed conversation's old termling still
+    # carries its id, and two agents resuming it would write over each other.
+    newest = {}
+    for r in rows:
+        if r.get("id") and r.get("last", 0) >= newest.get(r["id"], {}).get("last", -1):
+            newest[r["id"]] = r
+    for r in rows:   # a conversation already back in a running termling stays there
+        if r.get("id") and r["session"] in have:
+            newest[r["id"]] = r
     for r in order_parents_first(rows):
         if r["session"] in have:
             print("skip %s: already running" % r["session"])
+            continue
+        if r.get("id") and newest[r["id"]] is not r:
+            print("skip %s: %s resumes in %s" % (r["session"], r["id"], newest[r["id"]]["session"]))
             continue
         cwd = r["cwd"] if r["cwd"] and os.path.isdir(r["cwd"]) else os.path.expanduser("~")
         cmd = ""
@@ -265,10 +290,14 @@ def _agents_by_session(sessions, asleep=None):
 
 def _write_live(obj):
     os.makedirs(STATE, exist_ok=True)
+    obj["boot"] = _boot_time()
+    old = _json(LIVE, {})
+    if old.get("sessions") and old.get("boot") and obj["boot"] and old["boot"] != obj["boot"]:
+        os.replace(LIVE, PREBOOT)   # keep the pre-reboot picture rather than overwrite it
     tmp = os.path.join(STATE, "live.json.tmp")
     with open(tmp, "w") as f:
         json.dump(obj, f)
-    os.replace(tmp, os.path.join(STATE, "live.json"))
+    os.replace(tmp, LIVE)
 
 
 def snapshot(clear=False):
@@ -308,11 +337,16 @@ def watch(restore_first, since):
             break
         time.sleep(1)
     if restore_first:
-        live = _json(os.path.join(STATE, "live.json"), {})
+        live = _json(LIVE, {})
         was = set(live.get("sessions", []))
         now = set(_abduco_sessions() or [])
         # A reboot/crash: termlings were alive at the last snapshot and none survived.
-        if was and not (was & now):
+        # Compare boots, not names: sessions are named cove-<pid>, and the first shell
+        # after a boot gets about the same pid every time, so a new cove-1125 can share
+        # its name with an old one that ran since the previous boot (2026-11-10).
+        boot = _boot_time()
+        rebooted = bool(live.get("boot") and boot and live["boot"] != boot)
+        if was and (rebooted or not (was & now)):
             print("cove-recover: %d termlings were alive at %s; restoring" % (
                 len(was), datetime.fromtimestamp(live.get("time", 0)).strftime("%m-%d %H:%M")), flush=True)
             rows, live = manifest(time.time() - since * 3600)
@@ -339,7 +373,11 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--clear", action="store_true", help="snapshot: record an intended full stop")
     ap.add_argument("--restore", action="store_true", help="watch: restore after a reboot first")
+    ap.add_argument("--preboot", action="store_true", help="list/restore: use the snapshot from before the last reboot")
     a = ap.parse_args()
+    if a.preboot:
+        global LIVE
+        LIVE = PREBOOT
     if a.action == "snapshot":
         sys.exit(0 if snapshot(a.clear) else 1)
     if a.action == "watch":
