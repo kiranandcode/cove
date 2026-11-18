@@ -1,0 +1,33 @@
+--- abduco.c
++++ abduco.c
+@@ -244,7 +244,18 @@
+ 	if (!set_socket_name(&sockaddr, name) || (fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
+ 		return -1;
+ 	socklen_t socklen = offsetof(struct sockaddr_un, sun_path) + strlen(sockaddr.sun_path) + 1;
+-	if (connect(fd, (struct sockaddr*)&sockaddr, socklen) == -1) {
++	/* macOS refuses a connect to a full AF_UNIX listen backlog with ECONNREFUSED,
++	 * the same error as a dead session. A busy master drains its backlog within
++	 * milliseconds, so retry for a second before treating the socket as stale and
++	 * unlinking it; otherwise a live session loses its socket for good. */
++	for (int tries = 0; connect(fd, (struct sockaddr*)&sockaddr, socklen) == -1; tries++) {
++		if (errno == ECONNREFUSED && tries < 20) {
++			close(fd);
++			usleep(50000);
++			if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
++				return -1;
++			continue;
++		}
+ 		if (errno == ECONNREFUSED && stat(sockaddr.sun_path, &sb) == 0 && S_ISSOCK(sb.st_mode))
+ 			unlink(sockaddr.sun_path);
+ 		close(fd);
+--- server.c
++++ server.c
+@@ -59,7 +59,7 @@
+ 		return -1;
+ 	}
+ 
+-	if (listen(fd, 5) == -1) {
++	if (listen(fd, 128) == -1) {
+ 		unlink(sockaddr.sun_path);
+ 		close(fd);
+ 		return -1;
