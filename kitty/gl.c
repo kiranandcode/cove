@@ -488,7 +488,9 @@ typedef struct {
 } Buffer;
 
 
-static Buffer buffers[MAX_CHILDREN * 6 + 4] = {{0}};
+// cove: every termling is its own OS window (tab bar + border + window + title
+// VAOs = 19 buffers), so the stock pool capped the board at 161 termlings.
+static Buffer buffers[MAX_CHILDREN * 6 * 8 + 4] = {{0}};
 
 static ssize_t
 create_buffer(GLenum usage) {
@@ -560,7 +562,7 @@ typedef struct {
     ssize_t buffers[10];
 } VAO;
 
-static VAO vaos[4 * MAX_CHILDREN + 10] = {{0}};
+static VAO vaos[4 * MAX_CHILDREN * 8 + 10] = {{0}};
 
 ssize_t
 create_vao(void) {
