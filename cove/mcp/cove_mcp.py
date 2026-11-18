@@ -268,6 +268,40 @@ def _term(ref):
     return None
 
 
+REFRESH = os.path.abspath(os.path.join(HERE, "..", "cove-refresh.py"))
+
+
+def _reattached(t):
+    """A remote termling whose local cove-remote client is gone (e.g. after a macOS
+    re-login) shows only a local shell; reattach its remote session by name (via
+    cove-refresh) before an agent reads it or types into it. Returns the termling,
+    looked up again by session since it moves to a new kitty window."""
+    sess = (t or {}).get("session") or ""
+    if not sess or _relayed() or not (read_lineage().get(sess) or {}).get("host"):
+        return t
+    master, desc = _pids_of_session(sess)
+    if master is None:
+        return t
+    # `ps -A` once (0.1 s); `ps -p LIST` takes seconds on macOS.
+    want = set(desc)
+    out = subprocess.run(["/bin/ps", "-Ao", "pid=,command="], capture_output=True, text=True).stdout
+    cmds = "\n".join(l for l in out.splitlines() if l.split(None, 1)[0].isdigit() and int(l.split(None, 1)[0]) in want)
+    if "cove-remote" in cmds:
+        return t   # attached
+    try:
+        subprocess.run([sys.executable, REFRESH, "refresh", "--remote", "--only", sess],
+                       capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return t
+    for _ in range(20):   # the Cove relearns the session in its new window
+        nt = _term(sess)
+        if nt and nt.get("id") != t.get("id"):
+            time.sleep(2.0)   # let the reattached viewer replay its screen
+            return _term(sess) or nt
+        time.sleep(0.5)
+    return _term(sess) or t
+
+
 def require_child(ref):
     """A termling this agent spawned (or one of their descendants)."""
     t = _term(ref)
@@ -1119,7 +1153,7 @@ def _call_tool(name, args):
                 if not r.get("dead") and _is_descendant(s, sess, lin)]
         return {"children": kids, "reports": _mail(sess)}
     if name == "send":
-        c = require_child(args["to"])
+        c = _reattached(require_child(args["to"]))
         for k in args.get("keys") or []:
             _kitten("send-key", "--match", "id:%d" % int(c["pane_id"]), str(k))
         text = str(args.get("text") or "")
@@ -1128,7 +1162,7 @@ def _call_tool(name, args):
         _mark_sent(c["session"])
         return {"ok": True, "to": c.get("session") or c["id"], "id": c["id"]}   # session first: ids change on kitty restarts
     if name == "read":
-        c = _term(args["id"])
+        c = _reattached(_term(args["id"]))
         if c is None:
             raise ValueError("no termling %r" % args["id"])
         return {"id": c["id"], "name": c.get("name"),

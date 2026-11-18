@@ -140,7 +140,11 @@ def flush_and_repaint(tty_path, pids):
 def respawn_window(sess):
     kitten = os.environ.get("COVE_KITTEN", "")
     sock = os.environ.get("COVE_KITTY_SOCKET", "unix:/tmp/cove-kitty")
-    abduco = "/opt/homebrew/bin/abduco"
+    # The patched build (build-abduco.sh): stock abduco -A unlinks a busy session's
+    # socket on ECONNREFUSED and then creates a second master under the same name.
+    abduco = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "abduco")
+    if not os.path.exists(abduco):
+        abduco = "/opt/homebrew/bin/abduco"
     shell = os.environ.get("SHELL", "/bin/zsh")
     if not kitten or not os.path.exists(kitten):
         log("respawn %s skipped: no kitten (COVE_KITTEN=%r)" % (sess, kitten))
@@ -163,6 +167,25 @@ def main():
         prev = {}
 
     state = {"clients": {}, "masters": {}}
+
+    # 0. Live masters whose socket was deleted. abduco 0.6 listens with a backlog
+    # of 5, macOS refuses a connect to a full AF_UNIX backlog with ECONNREFUSED,
+    # and the client then unlinks the socket as if the session were dead. The
+    # master keeps running but `abduco` can't list it, so a kitty reload skips it
+    # and the termling ends up with no window (21 of them on 2026-11-18).
+    # SIGUSR1 makes the master recreate its socket.
+    sock_dir = os.environ.get("ABDUCO_SOCKET_DIR") or os.path.expanduser("~/.abduco")
+    try:
+        socks = {name.split("@", 1)[0] for name in os.listdir(sock_dir)}
+    except OSError:
+        socks = None
+    for sess, mpid in (masters.items() if socks is not None else ()):
+        if sess not in socks:
+            try:
+                os.kill(mpid, signal.SIGUSR1)
+                log("session %s (master %d) had lost its socket: recreated it (SIGUSR1)" % (sess, mpid))
+            except ProcessLookupError:
+                pass
 
     # 1. Spinning attach clients.
     for pid, sess in clients:
@@ -210,6 +233,13 @@ def main():
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE, "w") as f:
         json.dump(state, f)
+
+    # 3. Termlings left on a logged-out login session (whoami = bare uid, ssh
+    # "No user exists"): cove-refresh relaunches the safe ones under the same
+    # session name. Detached, so a slow refresh never delays the next tick.
+    subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "cove-refresh.py"),
+                      "auto"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
 
 
 if __name__ == "__main__":
