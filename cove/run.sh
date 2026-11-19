@@ -123,6 +123,9 @@ fi
 
 # The kitty window is created hidden (cove mode); only Godot is visible.
 # sync_to_monitor=no lets the hidden window keep rendering without a display link.
+# input_delay=0: render as soon as a child's output is parsed. kitty's default
+# 3ms batching was most of the keystroke->published-frame latency (5.2 -> 0.9 ms);
+# repaint_delay still caps each termling at 100 fps.
 # cove-shell.sh wraps each shell in an abduco session (survives a kitty restart;
 # see reload-kitty.sh). -o shell= makes Cmd+N windows use it too.
 WRAPPER="$REPO/cove/cove-shell.sh"
@@ -135,6 +138,7 @@ fi
     -o allow_remote_control=yes \
     -o macos_quit_when_last_window_closed=yes \
     -o sync_to_monitor=no \
+    -o input_delay=0 \
     -o font_size=16 \
     -o remember_window_size=no -o initial_window_width=110c -o initial_window_height=32c \
     -o "map cmd+n cove_new_os_window" \
