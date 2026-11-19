@@ -42,6 +42,10 @@ bool cove_window_suspended(id_type id);
 // the next cove_drain_control(); a no-op outside cove mode.
 void cove_enqueue_detach(id_type id, int32_t x, int32_t y);
 
+// A new OS window's GL context exists (and is current). In cove mode, drop its
+// view drawable: the window stays hidden and renders into its own FBO.
+void cove_os_window_created(void *glfw_window);
+
 // Re-adopt a previously detached OS window (called from the macOS drop watcher
 // when the user drags the native window back onto the Cove; main thread). Hides
 // it again, resumes frame export, and announces the adoption to Godot.
