@@ -542,7 +542,8 @@ attach_window(id_type os_window_id, id_type tab_id, id_type id) {
 static void
 destroy_tab(Tab *tab) {
     for (size_t i = tab->num_windows; i > 0; i--) remove_window_inner(tab, tab->windows[i - 1].id);
-    free_vao(tab->border_rects.vao_idx);
+    if (tab->border_rects.vao_idx > -1) free_vao(tab->border_rects.vao_idx);
+    tab->border_rects.vao_idx = -1;
     free(tab->border_rects.rect_buf);
     tab->border_rects.rect_buf = NULL;
     free(tab->windows);
@@ -580,11 +581,40 @@ destroy_os_window_item(OSWindow *w) {
     }
     Py_CLEAR(w->window_title);
     Py_CLEAR(w->tab_bar_render_data.screen);
-    free_vao(w->tab_bar_render_data.vao_idx);
+    if (w->tab_bar_render_data.vao_idx > -1) free_vao(w->tab_bar_render_data.vao_idx);
+    w->tab_bar_render_data.vao_idx = -1;
     free(w->tabs);
     w->tabs = NULL;
     free_bgimage(&w->background_image.override, true);
     zero_at_ptr(&w->background_image);
+    if (w->indirect_output.framebuffer_id) free_framebuffer(&w->indirect_output.framebuffer_id);
+    if (w->indirect_output.extra_fbo_id) free_framebuffer(&w->indirect_output.extra_fbo_id);
+    if (w->indirect_output.fbo_a_id) free_framebuffer(&w->indirect_output.fbo_a_id);
+    if (w->indirect_output.fbo_b_id) free_framebuffer(&w->indirect_output.fbo_b_id);
+    if (w->persist_texture_id) free_texture(&w->persist_texture_id);
+    if (w->persist_fbo_id) free_framebuffer(&w->persist_fbo_id);
+}
+
+// Free every GL object an OS window owns while its own context still exists.
+// Must run before glfwDestroyWindow(): remove_os_window() runs after it, when
+// w->handle is NULL, so its frees would go to no context at all (shared
+// textures/buffers leak; in the Cove that includes the termling's pair of
+// window-sized IOSurfaces) or to some other window's context (deleting that
+// window's same-numbered FBOs/VAOs). Everything freed here is zeroed so the
+// later teardown skips it.
+void
+release_os_window_gpu_resources(OSWindow *w) {
+    if (!w->handle) return;
+    make_os_window_context_current(w);  // glfwDestroyWindow() un-currents it after
+    cove_remove_window(w->id);
+    for (unsigned t = 0; t < w->num_tabs; t++) {
+        Tab *tab = w->tabs + t;
+        for (unsigned i = 0; i < tab->num_windows; i++) release_gpu_resources_for_window(tab->windows + i);
+        if (tab->border_rects.vao_idx > -1) free_vao(tab->border_rects.vao_idx);
+        tab->border_rects.vao_idx = -1;
+    }
+    if (w->tab_bar_render_data.vao_idx > -1) free_vao(w->tab_bar_render_data.vao_idx);
+    w->tab_bar_render_data.vao_idx = -1;
     if (w->indirect_output.framebuffer_id) free_framebuffer(&w->indirect_output.framebuffer_id);
     if (w->indirect_output.extra_fbo_id) free_framebuffer(&w->indirect_output.extra_fbo_id);
     if (w->indirect_output.fbo_a_id) free_framebuffer(&w->indirect_output.fbo_a_id);

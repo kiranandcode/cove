@@ -654,8 +654,15 @@ cove_remove_window(id_type id) {
     for (int i = 0; i < COVE_MAX; i++) {
         if (slots[i].id == id) {
 #ifdef __APPLE__
+            // The FBOs wrapping the IOSurfaces belong to this window's GL context
+            // (FBOs aren't shared). Deleting them under whichever context happens
+            // to be current deletes some *other* window's FBO name and leaks these
+            // ones -- and each leaked FBO keeps its texture and IOSurface alive.
+            OSWindow *osw = os_window_for_id(id);
+            void *prev = osw && osw->handle ? make_os_window_context_current(osw) : NULL;
             cove_macos_free(&slots[i].iosurf[0]);
             cove_macos_free(&slots[i].iosurf[1]);
+            if (prev) glfwMakeContextCurrent((GLFWwindow*)prev);
 #endif
             if (slots[i].base) munmap(slots[i].base, slots[i].mapped);
             if (slots[i].fd >= 0) close(slots[i].fd);

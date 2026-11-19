@@ -2263,6 +2263,7 @@ destroy_os_window(OSWindow *w) {
         // Ensure mouse cursor is visible and reset to default shape, needed on macOS
         show_mouse_cursor(w->handle);
         glfwSetCursor(w->handle, NULL);
+        release_os_window_gpu_resources(w);
         glfwDestroyWindow(w->handle);
     }
     w->handle = NULL;
