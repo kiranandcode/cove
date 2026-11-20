@@ -329,6 +329,7 @@ apply_detach(const PendingDetach *d) {
     if (!nsw) return;
     cove_remove_window(d->id);          // unlink the term file; Godot drops the termling
     if (detached_n < COVE_MAX) detached_ids[detached_n++] = d->id;
+    cove_macos_set_drawable(glfwGetNSGLContext((GLFWwindow*)osw->handle), nsw, true);  // it must present now
     cove_macos_detach_window(nsw, d->x, d->y, d->id, base_dir);
     osw->redraw_count++;                // the now-visible window needs a real present
     log_error("cove: detached os-window %llu to the desktop", (unsigned long long)d->id);
@@ -359,9 +360,22 @@ cove_readopt(uint64_t os_window_id) {
     detached_remove((id_type)os_window_id);
     OSWindow *osw = os_window_for_id((id_type)os_window_id);
     if (osw) osw->redraw_count++;       // force a frame so the term file reappears now
+#ifdef __APPLE__
+    if (osw && osw->handle) cove_macos_set_drawable(glfwGetNSGLContext((GLFWwindow*)osw->handle), glfwGetCocoaWindow((GLFWwindow*)osw->handle), false);
+#endif
     cove_emit_event("{\"event\":\"adopted\",\"term_id\":%llu}", (unsigned long long)os_window_id);
     wakeup_main_loop();
     log_error("cove: re-adopted os-window %llu into the cove", (unsigned long long)os_window_id);
+}
+
+void
+cove_os_window_created(void *glfw_window) {
+#ifdef __APPLE__
+    if (!cove_enabled() || !glfw_window || getenv("KITTY_COVE_KEEP_DRAWABLE")) return;
+    cove_macos_set_drawable(glfwGetNSGLContext((GLFWwindow*)glfw_window), glfwGetCocoaWindow((GLFWwindow*)glfw_window), false);
+#else
+    (void)glfw_window;
+#endif
 }
 
 bool
@@ -654,8 +668,15 @@ cove_remove_window(id_type id) {
     for (int i = 0; i < COVE_MAX; i++) {
         if (slots[i].id == id) {
 #ifdef __APPLE__
+            // The FBOs wrapping the IOSurfaces belong to this window's GL context
+            // (FBOs aren't shared). Deleting them under whichever context happens
+            // to be current deletes some *other* window's FBO name and leaks these
+            // ones -- and each leaked FBO keeps its texture and IOSurface alive.
+            OSWindow *osw = os_window_for_id(id);
+            void *prev = osw && osw->handle ? make_os_window_context_current(osw) : NULL;
             cove_macos_free(&slots[i].iosurf[0]);
             cove_macos_free(&slots[i].iosurf[1]);
+            if (prev) glfwMakeContextCurrent((GLFWwindow*)prev);
 #endif
             if (slots[i].base) munmap(slots[i].base, slots[i].mapped);
             if (slots[i].fd >= 0) close(slots[i].fd);

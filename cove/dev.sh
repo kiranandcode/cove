@@ -75,7 +75,7 @@ export COVE=1
 # use it too. abduco is a transparent passthrough, so rendering is unchanged.
 WRAPPER="$APP/cove-shell.sh"
 KITTY_COVE=1 KITTY_COVE_DIR="$DIR" nohup "$KITTY" --title cove \
-    --listen-on "$SOCK" -o allow_remote_control=yes -o sync_to_monitor=no \
+    --listen-on "$SOCK" -o allow_remote_control=yes -o sync_to_monitor=no -o input_delay=0 \
     -o font_size=16 -o remember_window_size=no \
     -o initial_window_width=110c -o initial_window_height=32c \
     -o "map cmd+n cove_new_os_window" \

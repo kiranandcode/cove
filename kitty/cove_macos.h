@@ -30,6 +30,11 @@ void cove_macos_free(CoveSurface *s);
 // window's render loop (keeps keystroke->pixels latency low). Idempotent.
 void cove_macos_keep_awake(void);
 
+// Detach (attached=false) or reattach a GL context's view drawable. Hidden
+// termlings render into their own FBO, so their drawable is wasted memory.
+// Main thread only.
+void cove_macos_set_drawable(void *nsglcontext, void *nswindow, bool attached);
+
 // Drag-out: turn a hidden cove NSWindow into a normal, visible desktop window
 // centred on (x, y) (Cocoa screen coords, bottom-left origin, points), flip the
 // app into the Dock, and start watching the window so a later titlebar-drag
