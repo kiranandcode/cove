@@ -110,28 +110,6 @@ cove_macos_free(CoveSurface *s) {
     s->w = s->h = 0; s->id = 0;
 }
 
-// --- hidden-window drawables ------------------------------------------------
-// A termling's NSWindow is never shown, and kitty renders it into its own FBO,
-// so the GL context's view drawable (a pair of window-sized IOSurfaces) and
-// AppKit's backing surface are dead weight: ~20-30 MB per termling on a Retina
-// Mac. Detach the context from its view while the window is hidden; reattach it
-// when the window is dragged out onto the desktop and must present again.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"  // NSOpenGLContext view API (all of NSGL is)
-void
-cove_macos_set_drawable(void *nsglcontext, void *nswindow, bool attached) {
-    NSOpenGLContext *ctx = (NSOpenGLContext*)nsglcontext;
-    if (!ctx) return;
-    if (attached) {
-        NSView *view = [(NSWindow*)nswindow contentView];
-        if (view && [ctx view] != view) [ctx setView:view];
-        [ctx update];
-    } else if ([ctx view]) {
-        [ctx clearDrawable];
-    }
-}
-#pragma clang diagnostic pop
-
 // --- drag-out / drag-in (detach a termling to the desktop, adopt it back) ----
 // A detached window is a normal kitty NSWindow on the desktop. There is no
 // public "window drag ended" notification, so a 120ms main-queue timer watches

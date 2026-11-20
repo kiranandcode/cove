@@ -2052,7 +2052,6 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         temp_window = glfwCreateWindow(640, 480, "temp", NULL, common_context, NULL);
         if (temp_window == NULL) glfw_failure;
         get_window_content_scale(temp_window, &xscale, &yscale, &xdpi, &ydpi);
-        cove_os_window_created(temp_window);  // its drawable would outlive it otherwise
     }
     FONTS_DATA_HANDLE fonts_data = load_fonts_data(OPT(font_size), xdpi, ydpi);
     PyObject *ret = PyObject_CallFunction(
@@ -2098,10 +2097,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
     apply_swap_interval(-1);
     // On Wayland the initial swap is allowed only after the first XDG configure event
-    // cove: the window stays hidden, so don't present (that would allocate and
-    // pin a window-sized drawable + AppKit backing surface for nothing).
-    if (cove_enabled()) cove_os_window_created(glfw_window);
-    else if (glfwAreSwapsAllowed(glfw_window)) glfwSwapBuffers(glfw_window);
+    if (glfwAreSwapsAllowed(glfw_window)) glfwSwapBuffers(glfw_window);
     glfwSetInputMode(glfw_window, GLFW_LOCK_KEY_MODS, true);
     PyObject *pret = PyObject_CallFunction(pre_show_callback, "N", native_window_handle(glfw_window));
     if (pret == NULL) return NULL;
