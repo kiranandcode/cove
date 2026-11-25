@@ -63,6 +63,7 @@ cleanup_startup() {
 
 [ -e "$KITTY" ] || { echo "kitty not built ($KITTY). Run cove/dev.sh first." >&2; exit 1; }
 [ -x "$KITTEN" ] || { echo "kitten not built ($KITTEN)" >&2; exit 1; }
+"$REPO/cove/kitty-stale.sh" --build || exit 1   # restarting onto a stale binary fixes nothing
 [ -x "$ABDUCO" ] || { echo "abduco not found at $ABDUCO" >&2; exit 1; }
 # One launch at a time (run.sh and dev.sh take the same lock; dev.sh passes it
 # down when it hands off to us).

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Cove: remind to rebuild when native kitty sources change under you (pull,
+# merge, checkout, commit, revert). Not installed automatically; link it as
+# post-merge, post-checkout, post-commit and post-rewrite in .git/hooks.
+REPO="$(git rev-parse --show-toplevel)"
+"$REPO/cove/kitty-stale.sh" 2>/dev/null && exit 0
+echo "cove: kitty/ native sources are newer than the build; run ./dev.sh build, then cove/reload-kitty.sh" >&2
+exit 0

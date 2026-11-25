@@ -20,6 +20,7 @@ ABDUCO="$APP/bin/abduco"
 
 [ -e "$KITTY" ] || { echo "kitty not built ($KITTY) — see cove/README.md" >&2; exit 1; }
 [ -x "$KITTEN" ] || { echo "kitten not built ($KITTEN)" >&2; exit 1; }
+"$APP/kitty-stale.sh" --build || exit 1   # never launch a binary older than its sources
 command -v "$GODOT" >/dev/null 2>&1 || { echo "godot not found; set GODOT=/path/to/godot" >&2; exit 1; }
 [ -x "$ABDUCO" ] || { echo "abduco not found at $ABDUCO" >&2; exit 1; }
 exec 9>/tmp/cove-launch.lock

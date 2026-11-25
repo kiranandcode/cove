@@ -54,5 +54,27 @@ else
     say claude "MISSING (install + 'claude login')"; FAIL=1
 fi
 
+# Stale native code: a commit to kitty's C/ObjC that was never built, or a kitty
+# started before its binary was rebuilt. (A revert sat unbuilt for days this way
+# and termlings kept rendering blank on the Air.)
+SO="$REPO/kitty/fast_data_types.so"
+if [ -f "$SO" ]; then
+    so_t="$(stat -f %m "$SO")"
+    if "$APP/kitty-stale.sh" 2>/dev/null; then
+        say kitty_build ok
+    else
+        say kitty_build "STALE (kitty/ sources newer than the build: ./dev.sh build)"; FAIL=1
+    fi
+    kpid="$(cat /tmp/cove/kitty.pid 2>/dev/null)"
+    if [ -n "$kpid" ] && kill -0 "$kpid" 2>/dev/null; then
+        start="$(ps -o lstart= -p "$kpid" | xargs -0 -I{} date -j -f '%a %b %d %T %Y' "{}" +%s 2>/dev/null)"
+        if [ -n "$start" ] && [ "$so_t" -gt "$start" ]; then
+            say kitty_running "STALE (kitty started before the current build: cove/reload-kitty.sh)"; FAIL=1
+        else
+            say kitty_running ok
+        fi
+    fi
+fi
+
 [ "$FAIL" -eq 0 ] && echo "cove-doctor: all good" || echo "cove-doctor: issues above"
 exit "$FAIL"
