@@ -14,8 +14,9 @@ Terminal plus mosh, built for the Cove:
 - **Resumable.** A daemon on the remote (`~/.cache/cove-remote/<session>/`)
   owns the pty and keeps 8 MB of output with byte offsets. When the link drops
   (sleep, wifi change, Tailscale relay), `attach` reconnects on its own. It
-  notices a wake from sleep by the wall clock jumping and reconnects about 1s
-  later, and it drops a link that's been silent for 7s. It replays exactly the bytes it missed and resends unacked keystrokes.
+  drops the old link on wake. Retries start at 1–2 s and back off
+  exponentially with jitter to 60 s. A connection that stays up for 30 s
+  resets the delay. It replays exactly the bytes it missed and resends unacked keystrokes.
   Nothing is duplicated and there are no gaps. While it's down, the nameplate
   reads `@ host, reconnecting` and the cursor shows `⟳ host`.
 - **Predicted typing.** Keystrokes appear at once, underlined, through kitty's
@@ -95,6 +96,14 @@ cove/bin/cove-remote attach kirans-macbook-pro -- 'make -j8 2>&1 | tee build.log
 ```
 cove/bin/cove-remote ls kirans-macbook-pro          # session, state, agent, cwd, cmd
 cove/bin/cove-remote kill kirans-macbook-pro SESSION
+```
+
+Local attaches to the same host and session share one bridge owner. Duplicates
+wait for it to exit. Each host admits eight bridges by default, across all its
+configured routes. Set the limit for new attaches in `~/.config/cove-remote/hosts`:
+
+```
+aws-dev  max-bridges  12
 ```
 
 ## Routes (LAN first)

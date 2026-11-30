@@ -15,9 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -62,14 +60,20 @@ type client struct {
 	meta      meta
 	rtt       time.Duration
 	lastRecv  time.Time
-	proto     int           // the daemon's protocol version (from welcome)
-	wasUp     bool          // connectVia got as far as a welcome (don't fail over)
-	route     string        // the ssh destination in use
-	ssh       *exec.Cmd     // the current link, killed to force a reconnect
-	wake      chan struct{} // skip the reconnect backoff
+	proto     int       // the daemon's protocol version (from welcome)
+	upSince   time.Time // welcome on this attempt (connectLoop only)
+	route     string    // the ssh destination in use
+	bridge    *localBridge
+	exiting   bool
+	wake      chan struct{} // process a wake request during backoff
 	waking    bool          // the host's wake command is running
 	asleep    bool          // unreachable, and it has a wake command: typing wakes it
 	wakeOK    bool          // an explicit attach or a keystroke asked for a wake
+
+	maxBridges  int
+	sessionLock *os.File
+	backoff     bridgeBackoff
+	retryAt     time.Time
 
 	exitCode chan int
 }
@@ -106,6 +110,10 @@ func runAttach(args []string) error {
 		os.Exit(2)
 	}
 	c := &client{host: fs.Arg(0), outOff: -1, exitCode: make(chan int, 1), wake: make(chan struct{}, 1)}
+	var err error
+	if c.maxBridges, err = bridgeLimit(c.host); err != nil {
+		return err
+	}
 	if c.remoteBin = *remoteBin; c.remoteBin == "" {
 		c.remoteBin = remoteBinFor(c.host)
 	}
@@ -204,6 +212,7 @@ func runAttach(args []string) error {
 			}
 			// The termling closed: detach. The remote session keeps running,
 			// and its window on the host closes.
+			time.AfterFunc(time.Second, func() { c.finish(0) }) // bound a blocked label write
 			c.sendLabel(true)
 			c.outMu.Lock()
 			os.Stdout.Write(c.pred.clear())
@@ -216,7 +225,10 @@ func runAttach(args []string) error {
 	go c.mirrorLoop()
 	go c.connectLoop()
 	code := <-c.exitCode
-	c.dropLink() // don't leave an orphaned ssh behind
+	c.connMu.Lock()
+	c.exiting = true
+	c.bridge.stop()
+	c.connMu.Unlock()
 	c.outMu.Lock()
 	os.Stdout.Write(c.pred.clear())
 	c.outMu.Unlock()
@@ -239,10 +251,8 @@ func (c *client) upgrade(oldTTY *term.State) {
 	os.Stdout.Write(c.pred.clear())
 	env := append(os.Environ(), fmt.Sprintf("COVE_REMOTE_RESUME=%d", c.outOff))
 	c.connMu.Lock()
-	if c.ssh != nil && c.ssh.Process != nil {
-		c.ssh.Process.Kill()
-	}
-	c.connMu.Unlock()
+	c.bridge.stop()
+	defer c.connMu.Unlock() // serialize exec with bridge startup
 	if oldTTY != nil {
 		term.Restore(0, oldTTY)
 	}
@@ -307,9 +317,7 @@ func (c *client) readStdin() {
 			}
 		}
 		if err != nil {
-			if err == io.EOF {
-				c.finish(0)
-			}
+			c.finish(0)
 			return
 		}
 	}
@@ -329,7 +337,11 @@ func (c *client) input(data []byte) {
 	if asleep || waking {
 		if asleep && !waking && typed {
 			c.logln("typed while %s is asleep: waking it", c.host)
-			c.dropLink() // skip the backoff and any connect attempt in flight
+			c.dropLink()
+			select {
+			case c.wake <- struct{}{}:
+			default:
+			}
 		}
 		return
 	}
@@ -365,18 +377,11 @@ func (c *client) flushInput(fw *frameWriter) {
 	}
 }
 
-// dropLink kills the current ssh; connectLoop then reconnects at once.
+// dropLink interrupts ssh, including a handshake in progress.
 func (c *client) dropLink() {
 	c.connMu.Lock()
-	cmd := c.ssh
-	c.connMu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		cmd.Process.Kill()
-	}
-	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
+	defer c.connMu.Unlock()
+	c.bridge.stop()
 }
 
 func (c *client) ticker() {
@@ -420,9 +425,13 @@ func (c *client) ticker() {
 }
 
 func (c *client) connectLoop() {
-	backoff := 250 * time.Millisecond
+	if err := c.lockSession(); err != nil {
+		c.logln("locking session: %v", err)
+		fmt.Fprintln(os.Stderr, "cove-remote:", err)
+		c.finish(1)
+		return
+	}
 	for {
-		began := time.Now()
 		err := c.connectOnce()
 		c.connMu.Lock()
 		if c.connected {
@@ -432,14 +441,9 @@ func (c *client) connectLoop() {
 		c.connMu.Unlock()
 		c.writeMeta()
 		c.logln("disconnected: %v", err)
-		if time.Since(began) > 10*time.Second {
-			backoff = 250 * time.Millisecond
-		}
 		select {
-		case <-time.After(backoff):
-			backoff = min(backoff*2, 4*time.Second)
-		case <-c.wake: // woke up or asked to: retry now
-			backoff = 250 * time.Millisecond
+		case <-time.After(max(time.Second, time.Until(c.retryAt))):
+		case <-c.wake: // wakeHost may start now; SSH still observes retryAt
 		}
 	}
 }
@@ -504,7 +508,7 @@ func (c *client) connectOnce() error {
 // command, rather than a link that was up and dropped.
 func (c *client) unreachable(err error) bool {
 	var ue unreachableError
-	return err != nil && !c.wasUp && errors.As(err, &ue) && wakeCommand(c.host) != ""
+	return err != nil && c.upSince.IsZero() && errors.As(err, &ue) && wakeCommand(c.host) != ""
 }
 
 // wakeHost runs the host's wake command (from ~/.config/cove-remote/hosts)
@@ -548,7 +552,7 @@ func (c *client) tryRoutes() error {
 		if i < len(rs)-1 {
 			timeout = 4
 		}
-		if err = c.connectVia(dest, timeout); err == nil || c.wasUp {
+		if err = c.connectVia(dest, timeout); err == nil || !c.upSince.IsZero() {
 			return err
 		}
 		c.logln("route %s failed: %v", dest, err)
@@ -563,41 +567,46 @@ func (c *client) tryRoutes() error {
 }
 
 func (c *client) connectVia(dest string, timeout int) error {
-	c.wasUp = false
-	cmd := exec.Command("ssh", "-tt", "-e", "none",
+	c.upSince = time.Time{}
+	time.Sleep(time.Until(c.retryAt))
+	slot, err := c.waitBridgeSlot()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var uptime time.Duration
+		if !c.upSince.IsZero() {
+			uptime = time.Since(c.upSince)
+		}
+		delay := c.backoff.next(uptime)
+		c.retryAt = time.Now().Add(delay)
+		// Cool down this host slot too: a queue of distinct failing
+		// sessions must not take turns spawning ssh at full speed.
+		time.AfterFunc(delay, func() { slot.Close() })
+	}()
+	c.connMu.Lock()
+	if c.exiting {
+		c.connMu.Unlock()
+		return errors.New("detaching")
+	}
+	bridge, err := startLocalBridge(c.sessionLock, slot, c.logf, "-tt", "-e", "none",
 		// IPv4 only: a .local name resolves to an IPv6 link-local address
 		// first, which can hang for half a minute before falling back.
-		"-o", "AddressFamily=inet",
+		"-o", "AddressFamily=inet", "-o", "ForkAfterAuthentication=no",
 		"-o", "BatchMode=yes", "-o", fmt.Sprintf("ConnectTimeout=%d", timeout), "-o", "LogLevel=ERROR",
 		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=4",
 		dest, shellQuote(c.remoteBin)+" bridge")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stderr = c.logf
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	c.connMu.Lock()
-	c.ssh = cmd
+	c.bridge = bridge
 	c.connMu.Unlock()
-	var exited chan error // set once something is already waiting on ssh
+	if err != nil {
+		return err
+	}
 	defer func() {
-		cmd.Process.Kill()
-		if exited != nil {
-			<-exited
-		} else {
-			cmd.Wait()
-		}
+		bridge.stop()
+		bridge.input.Close()
+		bridge.output.Close()
 		c.connMu.Lock()
-		if c.ssh == cmd {
-			c.ssh = nil
-		}
+		c.bridge = nil
 		c.connMu.Unlock()
 	}()
 	// Anything silent for too long is dead (a sleeping peer, a changed network).
@@ -606,7 +615,6 @@ func (c *client) connectVia(dest string, timeout int) error {
 	c.connMu.Lock()
 	c.lastRecv = time.Now()
 	c.connMu.Unlock()
-	up := false
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -620,7 +628,7 @@ func (c *client) connectVia(dest string, timeout int) error {
 				c.connMu.Lock()
 				idle := time.Since(c.lastRecv)
 				rtt := c.rtt
-				up = c.connected
+				up := c.connected
 				c.connMu.Unlock()
 				// Pings go every 2s, so a live link is never silent for long;
 				// allow for a slow one (3 round trips) before calling it dead.
@@ -633,30 +641,27 @@ func (c *client) connectVia(dest string, timeout int) error {
 				}
 				if idle > limit {
 					c.logln("no traffic for %v, dropping the link", idle)
-					cmd.Process.Kill()
+					bridge.stop()
 					return
 				}
 			}
 		}
 	}()
 
-	r := bufio.NewReaderSize(stdout, 256<<10)
+	r := bufio.NewReaderSize(bridge.output, 256<<10)
 	if err := waitMarker(r); err != nil {
 		// ssh closed its stdout, so it's exiting: see whether it never got
 		// as far as the host.
-		exited = make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
 		select {
-		case werr := <-exited:
-			exited <- werr // for the deferred cleanup
-			if sshFailed(werr) {
+		case <-bridge.done:
+			if sshFailed(bridge.err) {
 				return unreachableError{dest, err}
 			}
 		case <-time.After(2 * time.Second):
 		}
 		return err
 	}
-	fw := &frameWriter{w: stdin}
+	fw := &frameWriter{w: bridge.input}
 	c.outMu.Lock()
 	c.h.Resume = c.outOff
 	c.outMu.Unlock()
@@ -690,7 +695,7 @@ func (c *client) connectVia(dest string, timeout int) error {
 	c.fw, c.connected, c.everUp, c.proto, c.route = fw, true, true, w.Proto, dest
 	c.asleep, c.waking, c.wakeOK = false, false, false
 	c.connMu.Unlock()
-	c.wasUp = true
+	c.upSince = time.Now()
 	c.flushInput(fw)
 	c.writeMeta()
 	c.resetMirror()
@@ -748,7 +753,7 @@ func (c *client) connectVia(dest string, timeout int) error {
 			var e struct{ Code int }
 			json.Unmarshal(f.p, &e)
 			c.finish(e.Code)
-			select {} // main exits the process
+			select {} // main stops the bridge and exits
 		}
 	}
 }

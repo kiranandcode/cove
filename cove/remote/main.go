@@ -29,6 +29,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "supervise-ssh":
+		err = superviseSSH(os.Args[2:])
 	case "attach":
 		err = runAttach(os.Args[2:])
 	case "bridge":

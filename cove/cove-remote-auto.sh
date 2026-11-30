@@ -26,13 +26,20 @@ command -v "$WWID" >/dev/null 2>&1 || { echo "cove-remote-auto: wwid not on PATH
 command -v python3 >/dev/null 2>&1 || { echo "cove-remote-auto: python3 required" >&2; exit 1; }
 
 # Singleton: two viewers racing would each open shadows and duplicate them.
-PIDF="$DIR/remote-auto.pid"
-if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
-    echo "cove-remote-auto: already running (pid $(cat "$PIDF")); exiting" >&2
-    exit 0
-fi
-echo $$ > "$PIDF"
-trap 'rm -f "$PIDF"' EXIT
+# The lock belongs to the open file description shared with bash. The
+# kernel releases it on exit, including SIGKILL. Never unlink the inode.
+# A cold Cove launch recreates DIR. Key the lock by the kitty socket and
+# keep it outside that directory so the old viewer still owns it.
+lockdir="$HOME/.cache/cove-remote-attach"
+mkdir -p "$lockdir" || exit 1
+socket_key="$(printf '%s' "$SOCK" | cksum | cut -d' ' -f1)" || exit 1
+exec 9>>"$lockdir/auto-$socket_key.lock" || exit 1
+python3 -c 'import fcntl,sys
+try: fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: sys.exit(2)' || {
+    [ "$?" = 2 ] && exit 0
+    exit 1
+}
 
 TAB="$(printf '\t')"
 
@@ -42,7 +49,7 @@ echo "cove-remote-auto: mirroring peers' termlings every ${INTERVAL}s" >&2
 peers() {
     python3 -c 'import json,sys
 try: c=json.load(open(sys.argv[1]))
-except Exception: sys.exit(0)
+except (OSError, ValueError): sys.exit(1)
 for p in c.get("sync",{}).get("peers",[]): print(p.get("name",""))' "$CFG" 2>/dev/null
 }
 
@@ -51,50 +58,50 @@ open_shadows() {
     "$KITTEN" @ --to "$SOCK" ls 2>/dev/null | python3 -c '
 import sys, json
 try: d=json.load(sys.stdin)
-except Exception: sys.exit(0)
+except ValueError: sys.exit(1)
 for o in d:
     for t in o.get("tabs",[]):
         for w in t.get("windows",[]):
-            title=w.get("title") or ""
+            title=w.get("user_vars", {}).get("cove_remote_shadow") or w.get("title") or ""
             if title.startswith("◈"):
                 print(str(w.get("id"))+"\t"+title)'
 }
 
 while true; do
     # Desired shadow titles across all peers (newline-separated).
+    peer_names="$(peers)" || { sleep "$INTERVAL" 9>&-; continue; }
     desired="$(
-        for peer in $(peers); do
+        for peer in $peer_names; do
             [ -n "$peer" ] || continue
             # Keys are always `w<id>` (see cove-relay.sh). Match that shape so an
             # empty peer's human message ("No live termlings on <peer>.") isn't
             # mis-parsed into a bogus `◈ No @ <peer>` shadow that flap-opens
             # every cycle.
             "$WWID" termling list --peer "$peer" 2>/dev/null | awk -v p="$peer" -v m="$MARK" \
-                '$1 ~ /^w[0-9]+$/ {print m" "$1" @ "p}'
-        done
-    )"
+                '$1 ~ /^w[0-9]+$/ {print m" "$1" @ "p}' || exit 1
+        done | sort -u
+    )" || { sleep "$INTERVAL" 9>&-; continue; }
 
-    current="$(open_shadows)"
+    current="$(open_shadows)" || { sleep "$INTERVAL" 9>&-; continue; }
 
     # Close duplicate shadows of the same termling (keep the lowest id). Belt to
     # the singleton's braces: a hiccup could still leave two of one title.
-    printf '%s\n' "$current" | sort -t"$TAB" -k2 | awk -F"$TAB" \
+    printf '%s\n' "$current" | sort -t"$TAB" -k2,2 -k1,1n | awk -F"$TAB" \
         'NF{ if ($2==last) print $1; else last=$2 }' | while IFS= read -r dupid; do
         [ -n "$dupid" ] || continue
         "$KITTEN" @ --to "$SOCK" close-window --match "id:$dupid" >/dev/null 2>&1 || true
     done
-    current="$(open_shadows)"
 
     # Open any desired shadow that isn't open yet.
     printf '%s\n' "$desired" | while IFS= read -r title; do
         [ -n "$title" ] || continue
-        if ! printf '%s\n' "$current" | grep -Fq "	$title"; then
+        if ! cut -f2- <<< "$current" | grep -Fx "$title" >/dev/null; then
             body="${title#"$MARK" }"          # "<key> @ <peer>"
             key="${body%% @ *}"
             peer="${body##* @ }"
             # Open at a readable size (origin screens are ~50 rows; the default
             # ~18 would clip to the bottom slice). Cmd/Ctrl+scroll resizes further.
-            newid="$("$KITTEN" @ --to "$SOCK" launch --type=os-window --title "$title" --keep-focus \
+            newid="$("$KITTEN" @ --to "$SOCK" launch --type=os-window --title "$title" --var "cove_remote_shadow=$title" --keep-focus \
                 "$WWID" termling "$MODE" --peer "$peer" "$key" 2>/dev/null)"
             if [ -n "$newid" ]; then
                 "$KITTEN" @ --to "$SOCK" resize-os-window --match "id:$newid" --unit cells \
@@ -107,10 +114,10 @@ while true; do
     # Reap shadows whose remote termling is no longer advertised.
     printf '%s\n' "$current" | while IFS=$'\t' read -r id title; do
         [ -n "$id" ] || continue
-        if ! printf '%s\n' "$desired" | grep -Fqx "$title"; then
+        if ! grep -Fx "$title" <<< "$desired" >/dev/null; then
             "$KITTEN" @ --to "$SOCK" close-window --match "id:$id" >/dev/null 2>&1 || true
         fi
     done
 
-    sleep "$INTERVAL"
+    sleep "$INTERVAL" 9>&-
 done

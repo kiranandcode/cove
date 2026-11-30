@@ -10,10 +10,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func runStart(args []string) error {
@@ -55,7 +57,16 @@ func runStart(args []string) error {
 	if err != nil {
 		return err
 	}
-	c.Close()
+	defer c.Close()
+	// A successful dial can still be queued in the kernel while serve
+	// starts the pty. Wait for serve to accept and close our empty probe.
+	c.SetReadDeadline(time.Now().Add(8 * time.Second))
+	if err := c.(*net.UnixConn).CloseWrite(); err != nil {
+		return err
+	}
+	if _, err := io.Copy(io.Discard, c); err != nil {
+		return fmt.Errorf("waiting for session %s: %w", h.Session, err)
+	}
 	if _, err := os.Stat(filepath.Join(sessionDir(h.Session), "info.json")); err != nil {
 		return errors.New("session daemon started but wrote no info.json (see " + sessionDir(h.Session) + "/log)")
 	}

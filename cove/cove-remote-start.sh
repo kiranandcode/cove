@@ -23,7 +23,11 @@ fi
 WWID="$(command -v wwid)"
 
 pkill -f cove-relay.sh 2>/dev/null || true
-pkill -f cove-remote-auto.sh 2>/dev/null || true
+# Replace legacy auto-viewers on upgrade. Current viewers arbitrate startup
+# with flock and can finish an in-flight launch across a Cove restart.
+if [ -f "${KITTY_COVE_DIR:-/tmp/cove}/remote-auto.pid" ]; then
+    pkill -f cove-remote-auto.sh 2>/dev/null || true
+fi
 sleep 0.3
 
 WWID="$WWID" nohup "$APP/cove-relay.sh"       >/tmp/cove-relay.log 2>&1 &
