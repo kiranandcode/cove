@@ -13,7 +13,7 @@ config/features=PackedStringArray("4.6")
 # monitor refresh, so a freshly-published kitty frame is picked up in ~a few ms
 # instead of waiting up to a full 60Hz frame. Cheap: the scene is a handful of
 # sprites. Capped so we don't pin a core.
-run/max_fps=144
+run/max_fps=60
 
 [display]
 

@@ -154,6 +154,8 @@ var _notes := []             # [{project, event, term_id, ts}]
 # has focus and you're zoomed out (_ping); else it waits in the queue and the
 # notifications panel, and Cmd+' steps through them.
 const CoveAttentionScript := preload("res://scripts/Attention.gd")
+const VoiceModeScript := preload("res://scripts/VoiceMode.gd")
+var _voice: CanvasLayer = null   # voice mode (VoiceMode.gd): at home, agents take speech only
 var _attention = CoveAttentionScript.new()
 var _kitty_attn := {}        # term_id -> true: kitty's needs_attention flag, to ping on its rising edge
 var _attn_live := false      # the saved focus/queue is restored; kitty-flag pings may now fire
@@ -293,6 +295,9 @@ func _ready() -> void:
 	kitten_exe = OS.get_environment("COVE_KITTEN")
 	kitty_socket = OS.get_environment("COVE_KITTY_SOCKET")
 	_shot_path = OS.get_environment("COVE_SHOT")
+	_voice = VoiceModeScript.new()
+	_voice.type_text = _pty
+	add_child(_voice)
 	if ClassDB.class_exists("CoveInput"):
 		_sock = ClassDB.instantiate("CoveInput")
 		_try_connect_sock()
@@ -433,8 +438,9 @@ func _build_world() -> void:
 # Idle frame cap: rendering the whole board at full rate was the Cove's main
 # idle CPU cost (~a core with 120 termlings) even with nothing moving. After
 # IDLE_AFTER_MS without input or a camera flight, drop to IDLE_FPS; any input
-# event restores the full rate before it is handled.
-const BUSY_FPS := 144
+# event restores the full rate before it is handled. While idle, low-processor
+# mode also skips drawing any frame in which nothing on the board changed.
+const BUSY_FPS := 60
 const IDLE_FPS := 30
 const IDLE_AFTER_MS := 2000
 var _last_input_ms := 0
@@ -444,6 +450,7 @@ func _wake_fps() -> void:
 	_last_input_ms = Time.get_ticks_msec()
 	if Engine.max_fps != BUSY_FPS:
 		Engine.max_fps = BUSY_FPS
+		OS.low_processor_usage_mode = false
 
 
 func _idle_fps() -> void:
@@ -453,6 +460,7 @@ func _idle_fps() -> void:
 		_last_input_ms = Time.get_ticks_msec()
 	elif Time.get_ticks_msec() - _last_input_ms > IDLE_AFTER_MS:
 		Engine.max_fps = IDLE_FPS
+		OS.low_processor_usage_mode = true
 
 
 func _process(delta: float) -> void:
@@ -1121,6 +1129,9 @@ func _input(event: InputEvent) -> void:
 		_mod_right[event.keycode] = event.pressed and event.location == KEY_LOCATION_RIGHT
 	if not (event is InputEventKey and event.pressed and not event.echo):
 		return
+	if _voice != null and _voice.chord(event):
+		get_viewport().set_input_as_handled()
+		return
 	# While the search overlay is open, drive it: Esc closes, Up/Down move the
 	# highlight, Tab asks the AI, Enter commits. Every other key falls through to
 	# the focused LineEdit so typing the query works normally.
@@ -1520,6 +1531,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventKey:
 		if _bd_edit_id != "":
 			return
+		if _voice != null and _voice_key(event):
+			get_viewport().set_input_as_handled()
+			return
 		if not event.pressed:
 			_bd_key_released(event)
 		elif _focused_id == -1 or not _groups.has(_focused_id):
@@ -1550,6 +1564,19 @@ func _zoom_by(factor: float) -> void:
 
 func _zoom_at(_screen_pos: Vector2, dir: int) -> void:
 	_zoom_by(1.12 if dir > 0 else 1.0 / 1.12)
+
+
+# Voice mode gets first look at keys for the focused terminal: Space is push-to-
+# talk and typed text is blocked for agents (see VoiceMode.gd).
+func _voice_key(event: InputEventKey) -> bool:
+	var pane := 0
+	var agent := ""
+	if _focused_id != -1 and _groups.has(_focused_id):
+		var t = _groups[_focused_id].terminal
+		if not (t.emacs or t.page):
+			pane = t.pane_id
+			agent = str(_agents.get(pane, {}).get("agent", "shell"))
+	return _voice.handle_key(event, pane, agent)
 
 
 func _on_key(event: InputEventKey) -> void:
@@ -3609,10 +3636,15 @@ func _pump_notify() -> void:
 	f.close()
 	DirAccess.remove_absolute(taken)
 	var got := false
+	var stopped := PackedStringArray()
 	for line in content.split("\n", false):
 		var n = JSON.parse_string(line)
 		if typeof(n) != TYPE_DICTIONARY:
 			continue
+		var sess := str(n.get("session", ""))
+		if sess != "" and str(n.get("event", "")) in ["Stop", "Notification", "PermissionRequest"] \
+				and not (sess in stopped):
+			stopped.append(sess)
 		# Map to a cove terminal by abduco session (COVE_SESSION) when the line
 		# has one, else by kitty pane id. Skip agents that aren't in the cove.
 		var g := _find_by_session(str(n.get("session", "")))
@@ -3636,6 +3668,18 @@ func _pump_notify() -> void:
 		_ping(g.term_id)
 	if got:
 		_update_panel()
+	if not stopped.is_empty():
+		_nudge_parents(stopped)
+
+
+# An agent that spawned children and then ended its turn never hears that
+# they finished. cove-nudge.py types a note into such a parent once all its
+# children have stopped (waking it if it's asleep).
+func _nudge_parents(sessions: PackedStringArray) -> void:
+	var args := PackedStringArray(["-c", "exec /usr/bin/python3 \"$0\" \"$@\" >>/tmp/cove-nudge.log 2>&1",
+		ProjectSettings.globalize_path("res://cove-nudge.py")])
+	args.append_array(sessions)
+	_create_process("/bin/sh", args)
 
 
 # A termling needs you. It only takes the camera when nothing has focus and
