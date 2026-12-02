@@ -54,7 +54,7 @@
 #define COVE_HEADER_BYTES 64u
 #define COVE_FLAG_BOTTOM_UP 0x1u
 #define DEFAULT_DIR "/tmp/cove"
-#define COVE_MAX 256
+#define COVE_MAX 1024  // board slots: one per termling (256 filled up at ~255 termlings)
 
 typedef struct {
     id_type id;          // 0 == free slot
