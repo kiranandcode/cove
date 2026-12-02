@@ -105,7 +105,8 @@ class ReviewTest(unittest.TestCase):
 
     def test_busy_notification_children_and_missing_activity(self):
         for change, verdict in (({"busy": True}, "keep"), ({"attention": True}, "check"),
-                                ({"last_activity": None}, "check")):
+                                ({"last_activity": None}, "check"), ({"busy": None}, "check"),
+                                ({"attention": None}, "check")):
             with self.subTest(change=change):
                 api = FakeCove(self.tmp.name)
                 api.state["terminals"][0].update(change)
@@ -188,6 +189,62 @@ class ReviewTest(unittest.TestCase):
         decision["id"] = "cove-101"
         with self.assertRaisesRegex(ValueError, "only refine check"):
             review.review(self.api, {"decisions": [decision]})
+
+    def test_sleeping_agent_remains_reviewable(self):
+        self.api.screens["4"] = "💤 claude asleep since Wed 00:50 · type or scroll to wake"
+        fact = review.inventory(self.api)["inventory"][3]
+        self.assertEqual(fact["agent"], "claude")
+        self.assertTrue(fact["asleep"])
+        self.assertEqual(fact["verdict"], "check")
+
+    def test_changed_work_during_archive_prevents_kill(self):
+        result = review.review(self.api, {})
+        self.approve(result, result["inventory"][0])
+        real_archive = review.archive
+        def changing_archive(*args):
+            path = real_archive(*args)
+            self.api.state["terminals"][0]["busy"] = True
+            return path
+        with patch.object(review, "archive", side_effect=changing_archive):
+            self.assertIn("changed during archive", self.close(["cove-101"])[0]["error"])
+        self.assertFalse(self.api.killed)
+
+    def test_disk_failure_prevents_kill(self):
+        result = review.review(self.api, {})
+        self.approve(result, result["inventory"][0])
+        with patch.object(review, "archive", side_effect=OSError("disk full")):
+            self.assertIn("disk full", self.close(["cove-101"])[0]["error"])
+        self.assertFalse(self.api.killed)
+
+    def test_replaced_review_cannot_apply(self):
+        result = review.review(self.api, {})
+        self.approve(result, result["inventory"][0])
+        review.review(self.api, {})
+        with self.assertRaisesRegex(ValueError, "another review replaced"):
+            review.close(self.api, ["cove-101"], review_id=result["review_id"])
+        self.assertFalse(self.api.killed)
+
+    def test_native_output_timestamp_and_pane_identity(self):
+        import struct
+        hdr = [0] * 16
+        hdr[0], hdr[6], hdr[15] = 0x4B4D454E, 1, int(time.time())
+        (Path(self.tmp.name) / "term-1.rgba").write_bytes(struct.pack("<16I", *hdr))
+        fact = review.inventory(self.api)["inventory"][0]
+        self.assertEqual(fact["last_activity"], hdr[15])
+        self.assertEqual(fact["verdict"], "check")
+        hdr[6] = 1000
+        (Path(self.tmp.name) / "term-1.rgba").write_bytes(struct.pack("<16I", *hdr))
+        self.assertEqual(review.inventory(self.api)["inventory"][0]["last_activity"], 1000)
+
+    def test_inherited_parent_environment_cannot_prove_identity(self):
+        window = {"pid": 42, "cmdline": ["abduco", "-a", "cove-2"],
+                  "env": {"COVE_SESSION": "cove-1", "COVE_SPAWN_SESSION": "cove-2"}}
+        self.assertFalse(review.identity_matches({"session": "cove-1"}, window))
+        self.assertTrue(review.identity_matches({"session": "cove-2"}, window))
+        window["cmdline"] = ["cat", "cove-1"]
+        self.assertFalse(review.identity_matches({"session": "cove-1"}, window))
+        window["cmdline"] = ["/bin/sh", "/tmp/cove-shell.sh"]
+        self.assertTrue(review.identity_matches({"session": "cove-2"}, window))
 
     def test_numeric_or_traversal_ids_rejected(self):
         for ids in ([1], ["1"], ["../x"], ["cove-1/../2"], []):

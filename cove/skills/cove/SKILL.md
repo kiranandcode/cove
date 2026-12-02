@@ -30,6 +30,34 @@ error if you aren't in one.
 - **`find(query)`**: rank termlings by a natural-language description ("the one
   running the tests"). It returns matches and never changes focus.
 
+## Reviewing and closing old termlings
+
+- **`review_termlings(dry_run?, decisions?)`**: gather every termling's identity,
+  host/cwd/project, busy state and output/hook time, notification, lineage,
+  screen tail, Git changes/unpushed commits, and agent ending. Returns inventory,
+  close/check/keep proposals, PTY usage and board-slot usage. By default opens a
+  native review sheet; `dry_run=true` writes nothing and opens nothing.
+- Deterministic rules handle clear cases. Refine only `check` records through
+  `decisions=[{id: "cove-N", fingerprint, verdict, reason}]`. Copy the returned
+  fingerprint and ground the one-line reason in the facts. New output/work
+  invalidates a refinement. Proposing close never grants approval.
+- The user opens the same sheet with Shift+Cmd/Ctrl+R or Review termlings. It
+  shows live thumbnails and groups, supports j/k, space, Enter and the mouse,
+  and highlights hovered/selected termlings. Apply archives and closes accepted
+  sessions through Python, then displays results. Nothing is preselected.
+- **`close_termlings(ids)`**: accepts only stable `cove-N` sessions the user
+  approved in the sheet. Rechecks facts and archives full retained screen and
+  scrollback, metadata and lineage under `~/.cove/archive/<date>/` before ending
+  abduco and closing kitty. Approvals expire after 30 minutes and are single-use.
+  Dirty or uncertain work requires an individual selection; group approval
+  cannot include it. No implicit child closure. There is no agent approval flag.
+- A full board or exhausted PTYs produces a specific spawn error. The review
+  header shows both capacities; the board warns above 85% PTY usage. On older
+  kitty exporters, unknown slot limits stay unknown unless the operator supplies
+  `COVE_SLOT_LIMIT`; do not infer deployed limits from source code.
+
+See `cove/TERMLING-REVIEW.md` for safety checks, limitations and deployment.
+
 ## Telling the user how you're doing
 
 - **`status(state, summary?)`**: `needs_you`, `blocked` or `done` puts a "!"

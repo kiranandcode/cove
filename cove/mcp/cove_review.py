@@ -143,8 +143,9 @@ def classify(fact):
         return "keep", "Has live child termlings."
     if fact.get("attention"):
         return "check", "Attention notification has not been resolved."
-    if fact.get("screen_error") or git.get("repo") is None or git.get("dirty") is None or git.get("unpushed") is None:
-        return "check", "Screen or Git safety facts are incomplete."
+    if (fact.get("screen_error") or fact.get("busy") is None or fact.get("attention") is None
+            or git.get("repo") is None or git.get("dirty") is None or git.get("unpushed") is None):
+        return "check", "Screen, activity, attention or Git safety facts are incomplete."
     if fact["ending"] != "finished":
         return "check", f"Agent ending is {fact['ending']}; completion is unconfirmed."
     if fact.get("idle_seconds") is None or fact["idle_seconds"] < IDLE_SECONDS:
@@ -165,12 +166,22 @@ def windows(api):
 
 def identity_matches(term, window):
     session = term.get("session", "")
+    if not SESSION.fullmatch(session) or not window.get("pid"):
+        return False
     argv = window.get("cmdline", [])
-    # The startup command may be cove-shell.sh; its spawn env names the session.
-    env = window.get("env", {})
-    return bool(SESSION.fullmatch(session) and window.get("pid") and (
-        session in argv or env.get("COVE_SPAWN_SESSION") == session or env.get("COVE_SESSION") == session
-        or any(session in p.get("cmdline", []) for p in window.get("foreground_processes", []))))
+    commands = [argv] + [p.get("cmdline", []) for p in window.get("foreground_processes", [])]
+    actual = set()
+    for command in commands:
+        names = {os.path.basename(arg) for arg in command[:2]}
+        if names & {"abduco", "cove-reattach.sh"}:
+            actual.update(arg for arg in command if SESSION.fullmatch(arg))
+    if actual:
+        return actual == {session}
+    # COVE_SESSION may be inherited from the spawning parent. Never use it as
+    # identity evidence. Only a startup wrapper with its explicit spawn identity
+    # can be matched before the abduco argv has appeared in kitty's process list.
+    return ("cove-shell.sh" in {os.path.basename(arg) for arg in argv[:2]}
+            and window.get("env", {}).get("COVE_SPAWN_SESSION") == session)
 
 
 def inventory(api, terms=None):
@@ -336,6 +347,8 @@ def close(api, ids, archive_root=None, review_id=None):
             record = {"session": sess, "closed": False}
             results.append(record)
             try:
+                if load(directory / "review-current.json", {}).get("review_id") != review_id:
+                    raise ValueError("another review replaced this sheet")
                 original = next((f for f in report.get("inventory", []) if f["session"] == sess), None)
                 if not original or not re.fullmatch(r"[a-f0-9]{32}", review_id):
                     raise ValueError("no current user review for session")
@@ -361,12 +374,17 @@ def close(api, ids, archive_root=None, review_id=None):
                 fresh = inventory(api, [term])["inventory"][0]
                 if fingerprint(fresh) != fact["fingerprint"] or not fresh["closable"]:
                     raise ValueError("facts changed during archive; review again")
+                if load(directory / "review-current.json", {}).get("review_id") != review_id:
+                    raise ValueError("another review replaced this sheet during archive")
                 # End only this session; never cascade into unapproved children.
                 if fact["remote"]:
                     subprocess.run([str(Path(api.HERE).parent / "bin/cove-remote"), "kill", fact["host"], sess],
                                    capture_output=True, text=True, timeout=20, check=True)
-                if not api._kill_session(sess):
+                    record["remote_ended"] = True
+                ended = api._kill_session(sess)
+                if not ended and fact["pane_id"] in windows(api):
                     raise ValueError("abduco session not found; archive kept, window left open")
+                record["abduco_ended"] = True
                 # Killing abduco usually closes its attach window. Do not close a reused id.
                 remaining = windows(api).get(fact["pane_id"])
                 if remaining:

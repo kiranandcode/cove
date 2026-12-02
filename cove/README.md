@@ -208,3 +208,11 @@ and the text stays selectable. It rides on wwid's multi-device sync (see
 - Frames only advance when a terminal re-renders (i.e. when its content changes).
 - The IOSurface transport + input socket are macOS-only; other platforms use the
   file-readback transport and `kitten` for input.
+
+## Reviewing old termlings
+
+Agents call `review_termlings` to open a native Godot review sheet with inventory,
+close/check/keep proposals, live thumbnails, and PTY/slot usage. The user accepts
+closures with the mouse or j/k, space, Enter. Apply archives before closing and
+shows results. `close_termlings` uses the same approval checks. Nothing closes
+without consent. See [Termling review](TERMLING-REVIEW.md) for tests and deployment.

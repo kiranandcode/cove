@@ -40,7 +40,8 @@ def slot_usage(directory, kitty_pid, terminals):
     limit = os.environ.get("COVE_SLOT_LIMIT", "")
     return {"used": sum(t.get("agent") not in {"page", "godot", "emacs"} for t in terminals),
             "limit": int(limit) if limit.isdigit() and int(limit) > 0 else None,
-            "source": "operator COVE_SLOT_LIMIT" if limit else "unpublished by running kitty"}
+            "source": "operator COVE_SLOT_LIMIT" if limit else "unpublished by running kitty",
+            "used_source": "board state estimate; native capacity publisher unavailable"}
 
 
 def pty_error(usage):

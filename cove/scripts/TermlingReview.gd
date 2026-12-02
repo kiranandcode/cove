@@ -10,7 +10,7 @@ var _dialog: AcceptDialog
 var _rows: VBoxContainer
 var _scroll: ScrollContainer
 var _header: Label
-var _feedback: Label
+var _feedback: TextEdit
 var _report := {}
 var _facts: Array = []
 var _widgets: Array = []
@@ -48,8 +48,10 @@ func _ready() -> void:
 	var help := Label.new()
 	help.text = "j/k: select · space: accept/reject closing · Enter: apply · Esc: dismiss. No rows are preselected."
 	content.add_child(help)
-	_feedback = Label.new()
-	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_feedback = TextEdit.new()
+	_feedback.editable = false
+	_feedback.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	_feedback.custom_minimum_size.y = 90
 	content.add_child(_feedback)
 	_apply_button = Button.new()
 	_apply_button.text = "Apply accepted closures"
@@ -98,7 +100,7 @@ func _process(delta: float) -> void:
 		var messages: Array[String] = []
 		for item in result.get("results", []):
 			messages.append("%s: %s" % [item.get("session", ""),
-				"closed · archived at " + str(item.get("archive", "")) if item.get("closed", false) else "kept open · " + str(item.get("error", "unknown error"))])
+				"closed · archived at " + str(item.get("archive", "")) if item.get("closed", false) else "closure not confirmed · " + str(item.get("error", "unknown error"))])
 		_feedback.text = "\n".join(messages) if not messages.is_empty() else str(result.get("error", "Close worker failed. No success was confirmed."))
 		_accepted.clear()
 		_refresh_checks()
@@ -312,6 +314,8 @@ func _apply() -> void:
 	var ids: Array[String] = []
 	for fact in _facts:
 		var accepted: bool = _accepted.get(fact.session, false)
+		if not accepted and not str(fact.session).begins_with("cove-"):
+			continue  # Embedded pages/apps have no abduco session or approval.
 		if not _decide(fact, "close" if accepted else "reject", _scopes.get(fact.session, "individual")):
 			_feedback.text = "Could not save approvals; nothing was submitted."
 			return

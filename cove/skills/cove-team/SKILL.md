@@ -86,3 +86,13 @@ When the todo is all ticked:
 - A task that is itself a team can go to a child lead: spawn it with "Use
   cove-team: <task>" and it builds its own frames inside the one you gave it.
   Its arrows go to its own team.
+
+## Reviewing a crowded board
+
+Use `review_termlings` to inventory old sessions and open the native review
+sheet. Resolve only unclear proposals with evidence. The user selects closures;
+Apply runs the shared archive-and-close flow. `close_termlings(ids)` can consume
+those same UI approvals, but cannot create them. Use this flow for board cleanup,
+including finished children when the user requires approval. It never closes
+children implicitly or accepts dirty work through a group selection. A read-only
+`review_termlings(dry_run=true)` also reports PTY and board-slot pressure.

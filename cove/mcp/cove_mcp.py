@@ -711,7 +711,7 @@ class Image:
 
 TOOLS = [
     {"name": "review_termlings",
-     "description": "Inventory every termling without typing or focusing. Returns facts, close/keep/check proposals and PTY/board-slot usage. dry_run=true writes nothing; otherwise publishes a user review on the board. An agent may refine ONLY check proposals with decisions grounded in facts and their fingerprint. Proposals never approve closing.",
+     "description": "Inventory every termling without typing or focusing. Returns facts, close/keep/check proposals and PTY/board-slot usage. dry_run=true writes nothing; otherwise opens the native review sheet with thumbnails and keyboard/mouse approval. An agent may refine ONLY check proposals with decisions grounded in facts and their fingerprint. Proposals never approve closing.",
      "inputSchema": {"type": "object", "properties": {
          "dry_run": {"type": "boolean", "default": False},
          "decisions": {"type": "array", "items": {"type": "object", "properties": {
@@ -907,6 +907,8 @@ def relay(name, args):
     _append(CMDS, {"cmd": "rpc", "req": req, "session": my_session(), "tool": name, "args": args})
     if name == "wait":
         wait = min(float(args.get("timeout", 900)), 3600.0) + 120
+    elif name in {"review_termlings", "close_termlings"}:
+        wait = 900.0  # bounded Git/SSH probes and per-session archival on large boards
     elif name == "spawn":
         wait = 300.0   # waking a hibernated host, then settling claude
     else:
