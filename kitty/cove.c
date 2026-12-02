@@ -489,6 +489,21 @@ cove_start_input_thread(void) {
     if (pthread_create(&input_thread, NULL, input_thread_main, NULL) == 0) pthread_detach(input_thread);
 }
 
+// Publish the running binary's capacity, not a guess from source or board state.
+// All callers are on the main thread. Atomic replacement keeps readers coherent.
+static void
+publish_capacity(void) {
+    int used = 0;
+    for (int i = 0; i < COVE_MAX; i++) if (slots[i].id) used++;
+    char path[4096], tmp[4096];
+    snprintf(path, sizeof path, "%s/capacity.json", base_dir);
+    snprintf(tmp, sizeof tmp, "%s/capacity.json.tmp", base_dir);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\"pid\":%ld,\"used\":%d,\"limit\":%d}\n", (long)getpid(), used, COVE_MAX);
+    if (fclose(f) == 0) rename(tmp, path);
+}
+
 bool
 cove_enabled(void) {
     if (state == -1) {
@@ -496,6 +511,7 @@ cove_enabled(void) {
         base_dir = resolve_dir();
         if (state) {
             mkdir(base_dir, 0755);
+            publish_capacity();
             log_error("cove: enabled, exporting terminals to %s/term-<id>.rgba", base_dir);
             cove_start_input_thread();
 #ifdef __APPLE__
@@ -518,7 +534,7 @@ slot_for(id_type id) {
         if (slots[i].id == id) return &slots[i];
         if (!free_slot && slots[i].id == 0) free_slot = &slots[i];
     }
-    if (free_slot) { memset(free_slot, 0, sizeof *free_slot); free_slot->id = id; free_slot->fd = -1; }
+    if (free_slot) { memset(free_slot, 0, sizeof *free_slot); free_slot->id = id; free_slot->fd = -1; publish_capacity(); }
     return free_slot;
 }
 
@@ -670,6 +686,7 @@ cove_remove_window(id_type id) {
             path_for(id, path, sizeof path);
             unlink(path);
             memset(&slots[i], 0, sizeof slots[i]);
+            publish_capacity();
             return;
         }
     }

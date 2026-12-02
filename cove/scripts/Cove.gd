@@ -318,6 +318,7 @@ func _ready() -> void:
 	_reconcile()
 	_restore_after_reconcile()
 	_start_ls_poll()
+	add_child(preload("res://scripts/TermlingReview.gd").new())
 
 
 func _set_window_icon() -> void:
@@ -3525,6 +3526,7 @@ func _write_state() -> void:
 			"title": str(info.get("title", "")),
 			"project": str(note.get("project", "")),
 			"last_event": str(note.get("event", "")),
+			"last_activity": g.terminal.last_activity,
 			"zone": _bd_container_name(str(_zone_of.get(id, ""))),
 			"container": _zone_of.get(id, null),   # board shape id; "" loose, null not restored yet
 		})

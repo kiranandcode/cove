@@ -24,6 +24,8 @@ Register in ~/.claude.json under mcpServers, e.g.:
            "args": ["/Users/.../kitty/cove/mcp/cove_mcp.py"]}
 """
 import sys, json, os, re, time, uuid, random, signal, base64, subprocess, shlex
+import cove_review
+import cove_resources
 import cove_find  # sibling module: semantic terminal resolver
 import cove_harness  # sibling module: look / lint / run (the spatial harness)
 
@@ -211,6 +213,11 @@ def _kitten(*args, timeout=15):
     r = subprocess.run([kitten, "@", "--to", sock] + list(args),
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
+        if args[0] == "launch":
+            error = cove_resources.spawn_error(cove_resources.pty_usage(),
+                cove_resources.slot_usage(DIR, _kitty_pid(), _terms()), r.stderr or r.stdout)
+            if error:
+                raise ValueError(error)
         raise ValueError("kitten @ %s failed: %s" % (args[0], (r.stderr or r.stdout).strip()[:300]))
     return r.stdout
 
@@ -497,7 +504,7 @@ def _pids_of_session(sess):
         procs[pid] = sp[2]
         kids.setdefault(ppid, []).append(pid)
     for pid, cmd in procs.items():
-        if "abduco" in cmd and re.search(r"(^|\s)%s(\s|$)" % re.escape(sess), cmd) and kids.get(pid):
+        if os.path.basename(cmd.split(None, 1)[0]) == "abduco" and re.search(r"(^|\s)%s(\s|$)" % re.escape(sess), cmd) and kids.get(pid):
             desc, q = [], list(kids[pid])
             while q:
                 c = q.pop()
@@ -703,6 +710,17 @@ class Image:
 
 
 TOOLS = [
+    {"name": "review_termlings",
+     "description": "Inventory every termling without typing or focusing. Returns facts, close/keep/check proposals and PTY/board-slot usage. dry_run=true writes nothing; otherwise publishes a user review on the board. An agent may refine ONLY check proposals with decisions grounded in facts and their fingerprint. Proposals never approve closing.",
+     "inputSchema": {"type": "object", "properties": {
+         "dry_run": {"type": "boolean", "default": False},
+         "decisions": {"type": "array", "items": {"type": "object", "properties": {
+             "id": {"type": "string"}, "fingerprint": {"type": "string"},
+             "verdict": {"type": "string", "enum": ["close", "keep", "check"]},
+             "reason": {"type": "string"}}, "required": ["id", "fingerprint", "verdict", "reason"]}}}}},
+    {"name": "close_termlings",
+     "description": "Archive and close ONLY stable session ids approved by the user in the board review. Revalidates facts and expires approvals after 30 minutes. Uncommitted/uncertain work requires an individual selection. Never cascades to children. No approval argument exists: agents cannot grant consent.",
+     "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]}},
     {"name": "whoami",
      "description": "Your own termling: id, session, name, frame (container), agent, position. Errors if you're not running inside the Cove.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -877,7 +895,7 @@ def _child_view(sess, rec, terms_by_sess):
 # host too unless it asks for host "local".
 
 RELAYED = {"whoami", "children", "spawn", "send", "read", "wait", "kill", "place", "link", "screenshot",
-           "look", "lint", "run"}
+           "look", "lint", "run", "review_termlings", "close_termlings"}
 
 
 def _relayed():
@@ -946,6 +964,10 @@ def call_tool(name, args):
 
 
 def _call_tool(name, args):
+    if name == "review_termlings":
+        return cove_review.review(sys.modules[__name__], args)
+    if name == "close_termlings":
+        return cove_review.close(sys.modules[__name__], args["ids"])
     if name == "whoami":
         t = me()
         if not t:
@@ -1059,6 +1081,10 @@ def _call_tool(name, args):
         return Image(png, {"rect": rect or read_state().get("view")})
 
     if name == "spawn":
+        resource_error = cove_resources.spawn_error(cove_resources.pty_usage(),
+            cove_resources.slot_usage(DIR, _kitty_pid(), _terms()))
+        if resource_error:
+            raise ValueError(resource_error)
         t = require_me()
         sess = my_session()
         if not sess:
@@ -1102,7 +1128,9 @@ def _call_tool(name, args):
         write_lineage(lin)
         ct = _wait_for_pane(pane, child, zone)
         if ct is None:
-            raise ValueError("launched window %d but it never showed up on the board" % pane)
+            resource_error = cove_resources.spawn_error(cove_resources.pty_usage(),
+                cove_resources.slot_usage(DIR, _kitty_pid(), _terms()), timed_out=True)
+            raise ValueError(resource_error or "launched window %d but it never showed up on the board" % pane)
         res = {"id": ct["id"], "session": child, "pane_id": pane, "rect": ct.get("rect"),
                "zone": ct.get("zone"), "cwd": cwd}
         if args.get("link", True):   # always from the spawner's own termling
