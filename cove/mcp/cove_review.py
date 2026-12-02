@@ -14,6 +14,7 @@ import re
 import shlex
 import socket
 import subprocess
+import struct
 import time
 import uuid
 
@@ -50,7 +51,7 @@ def git_facts(cwd):
     import subprocess
     result = {"repo": None, "dirty": None, "unpushed": None}
     def git(*args):
-        return subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args],
+        return subprocess.run(["git", "--no-optional-locks", "-c", "status.relativePaths=false", "-C", cwd, *args],
                               capture_output=True, timeout=8,
                               env=dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C"))
     try:
@@ -99,9 +100,14 @@ def cwd_facts(host, cwd, connected=True):
     try:
         proc = subprocess.run(["ssh", "-oBatchMode=yes", "-oConnectTimeout=3",
                                "-oStrictHostKeyChecking=yes", host, command],
-                              capture_output=True, text=True, timeout=35, check=True)
+                              capture_output=True, text=True, timeout=35)
+        if proc.returncode:
+            return {"repo": None, "dirty": None, "unpushed": None,
+                    "error": f"{host}: " + proc.stderr.strip()[-250:]}
         return json.loads(proc.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError) as err:
+    except subprocess.TimeoutExpired:
+        return {"repo": None, "dirty": None, "unpushed": None, "error": f"{host}: Git probe timed out"}
+    except (OSError, ValueError) as err:
         return {"repo": None, "dirty": None, "unpushed": None, "error": str(err)[:250]}
 
 
@@ -170,7 +176,14 @@ def identity_matches(term, window):
 def inventory(api, terms=None):
     state = api.read_state()
     lineage = api.read_lineage()
-    terms = api._terms(lineage) if terms is None else terms
+    live_terms = api._terms(lineage)
+    if terms is None:
+        terms = live_terms
+    else:
+        sessions = {t.get("session") for t in terms}
+        terms = [t for t in live_terms if t.get("session") in sessions]
+        if len(terms) != len(sessions):
+            raise ValueError("session disappeared during review")
     now = time.time()
     try:
         live_windows = windows(api)
@@ -201,7 +214,15 @@ def inventory(api, terms=None):
         fact["notification"] = {"event": event, "ts": latest.get("ts"), "summary": latest.get("summary", ""), "queued": sess in queued}
         fact["pending"] = event in {"needs_you", "blocked", "Notification"}
         stamps = [v for v in (t.get("last_activity"), latest.get("ts")) if isinstance(v, (float, int)) and v > 0]
-        activity = None
+        # Header word 15 is native PTY-output time, not a render timestamp.
+        # Verify the pane too: stale files from earlier kitty runs can persist.
+        try:
+            with (Path(api.DIR) / f"term-{int(t['id'])}.rgba").open("rb") as frame:
+                header = struct.unpack("<16I", frame.read(64))
+            if header[0] == 0x4B4D454E and (header[6] | header[7] << 32) == t["pane_id"] and 0 < header[15] <= now:
+                stamps.append(header[15])
+        except (OSError, ValueError, KeyError, struct.error):
+            pass
         if SESSION.fullmatch(sess):
             try:
                 mode, stamp = (Path(api.DIR) / "activity" / sess).read_text().split()
@@ -225,6 +246,9 @@ def inventory(api, terms=None):
             fact["screen_hash"] = hashlib.sha256(screen.encode()).hexdigest()
         except (OSError, ValueError, subprocess.SubprocessError) as err:
             fact.update(screen_tail="", screen_hash="", screen_error=str(err))
+        sleeping = re.search(r"💤\s+(claude|codex|opencode)\s+asleep", fact["screen_tail"])
+        if fact["agent"] == "shell" and sleeping:
+            fact.update(agent=sleeping[1], asleep=True, agent_source="Cove sleeping-agent banner")
         fact["ending"] = ending(fact["screen_tail"], event) if fact["agent"] != "shell" else "shell"
         fact["verdict"], fact["reason"] = classify(fact)
         fact["deterministic_verdict"] = fact["verdict"]
@@ -256,6 +280,10 @@ def review(api, args):
         report["review_path"] = str(Path(api.DIR) / "reviews" / (report["review_id"] + ".json"))
         atomic_json(report["review_path"], report)
         atomic_json(Path(api.DIR) / "review-current.json", report)
+        try:
+            report["ui"] = api.send(api.CMDS, {"cmd": "review_open"})
+        except ValueError as err:
+            report["ui"] = {"ok": False, "error": str(err)}
     return report
 
 
@@ -293,7 +321,7 @@ def archive(root, fact, screen, scrollback, approval):
     return target
 
 
-def close(api, ids, archive_root=None):
+def close(api, ids, archive_root=None, review_id=None):
     if not isinstance(ids, list) or not ids or any(not isinstance(s, str) or not SESSION.fullmatch(s) for s in ids):
         raise ValueError("ids must be nonempty stable cove-<digits> sessions")
     directory = Path(api.DIR)
@@ -301,6 +329,8 @@ def close(api, ids, archive_root=None):
     with (directory / "review-close.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         report = load(directory / "review-current.json", {})
+        if review_id is not None and review_id != report.get("review_id"):
+            raise ValueError("another review replaced this sheet; reopen review")
         review_id = report.get("review_id", "")
         for sess in dict.fromkeys(ids):
             record = {"session": sess, "closed": False}
@@ -343,6 +373,8 @@ def close(api, ids, archive_root=None):
                     if remaining.get("pid") != fact["window_pid"] or not identity_matches(term, remaining):
                         raise ValueError("window identity changed after abduco exit")
                     api._kitten("close-window", *match)
+                    if fact["pane_id"] in windows(api):
+                        raise ValueError("kitty window is still open; archive kept")
                 if api._pids_of_session(sess)[0] is not None:
                     raise ValueError("abduco still alive; archive kept")
                 record["closed"] = True
@@ -358,8 +390,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resources", action="store_true")
+    parser.add_argument("--apply", type=Path)
     args = parser.parse_args()
-    if args.resources:
+    if args.apply:
+        request = load(args.apply, {})
+        try:
+            result = close(cove_mcp, request.get("ids"), review_id=request.get("review_id", ""))
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            result = {"error": str(err)}
+        atomic_json(str(args.apply) + ".result.json", result)
+    elif args.resources:
         atomic_json(Path(cove_mcp.DIR) / "resources.json", {
             "ptys": pty_usage(), "slots": slot_usage(cove_mcp.DIR, cove_mcp._kitty_pid(), cove_mcp._terms())})
     else:

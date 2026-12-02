@@ -24,6 +24,8 @@ const CarryGroup := preload("res://scripts/CarryGroup.gd")
 const GroundGrid := preload("res://scripts/GroundGrid.gd")
 const DIR := "/tmp/cove"
 
+var _termling_review: CanvasLayer
+
 var kitten_exe := ""
 var kitty_socket := ""
 
@@ -318,7 +320,9 @@ func _ready() -> void:
 	_reconcile()
 	_restore_after_reconcile()
 	_start_ls_poll()
-	add_child(preload("res://scripts/TermlingReview.gd").new())
+	_termling_review = preload("res://scripts/TermlingReview.gd").new()
+	_termling_review.board = self
+	add_child(_termling_review)
 
 
 func _set_window_icon() -> void:
@@ -1123,6 +1127,13 @@ func _order_by_proximity(from_id: int) -> Array:
 # _unhandled_input). Accept Cmd+N or Ctrl+N.
 func _input(event: InputEvent) -> void:
 	_wake_fps()
+	if _termling_review != null:
+		if _termling_review.is_open():
+			return
+		if event is InputEventKey and event.pressed and event.shift_pressed and (event.meta_pressed or event.ctrl_pressed) and event.keycode == KEY_R:
+			_termling_review.show_review()
+			get_viewport().set_input_as_handled()
+			return
 	if _target_id != -1 and _target_input(event):
 		get_viewport().set_input_as_handled()
 		return
@@ -1345,6 +1356,8 @@ func _drag_bytes(t, cell: Vector2i, phase: int) -> PackedByteArray:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _termling_review != null and _termling_review.is_open():
+		return
 	if event is InputEventMouseButton:
 		# A click out in the world (not on a marker) takes over from the radial jump.
 		if _radial_open and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
@@ -3074,6 +3087,8 @@ func _exec_command(c: Dictionary) -> String:
 	if cmd in ["move", "follow", "stop", "focus", "gather", "scatter", "release", "autozone"]:
 		return "'%s' isn't allowed: the user arranges the Cove" % cmd
 	match cmd:
+		"review_open":
+			_termling_review.show_review()
 		"rename":
 			var g := _find(int(c.get("id", -1)))
 			if g == null:
@@ -11971,3 +11986,24 @@ func _fs_draw_ghost(o: CanvasItem) -> void:
 	o.draw_style_box(_cal_box(Color(0.15, 0.16, 0.19, 0.95), true, 5.0), r)
 	o.draw_string(f, Vector2(r.position.x + 10.0 / z, r.get_center().y + f.get_ascent(px) * 0.38), name,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, px, BD_BM_TEXT)
+
+
+# Read a visible review thumbnail without typing, focusing or moving the camera.
+func review_thumbnail(session: String):
+	for id in _sessions:
+		if _sessions[id] == session and _groups.has(id):
+			var terminal = _groups[id].terminal
+			var prior: bool = terminal.force_read
+			terminal.force_read = true
+			terminal.poll()
+			terminal.force_read = prior
+			return terminal.screen
+	return null
+
+
+func review_highlight(session: String) -> void:
+	var id := _bd_term_id("term:" + session)
+	if id != -1:
+		var rect = _bd_term_rect(_bd_term_key(id))
+		if rect != null:
+			_bd_presence_add(session, rect, "look")

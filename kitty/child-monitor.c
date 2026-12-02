@@ -11,6 +11,7 @@
 #include "threading.h"
 #include "screen.h"
 #include "cove.h"
+#include <time.h>
 #include "monotonic.h"
 #include <termios.h>
 #include <unistd.h>
@@ -508,6 +509,7 @@ do_parse(ChildMonitor *self, Screen *screen, monotonic_t now, bool flush) {
     ParseData pd = {.dump_callback = self->dump_callback, .now = now};
     self->parse_func(screen, &pd, flush);
     if (pd.input_read) {
+        if (cove_enabled()) screen->cove_last_output = (uint32_t)time(NULL);
         if (pd.write_space_created) wakeup_io_loop(self, false);
         if (screen->paused_rendering.expires_at) {
             set_maximum_wait(MAX(0, screen->paused_rendering.expires_at - now));

@@ -35,10 +35,12 @@ def slot_usage(directory, kitty_pid, terminals):
             return dict(rec, source="running kitty")
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    # Old binaries do not publish capacity. Do not read the *source* COVE_MAX:
-    # edited source says nothing about the already-running binary.
+    # A newly rebuilt legacy binary can have either 256 or 1024 slots. A limit
+    # supplied by the operator is explicit; never infer it from edited source.
+    limit = os.environ.get("COVE_SLOT_LIMIT", "")
     return {"used": sum(t.get("agent") not in {"page", "godot", "emacs"} for t in terminals),
-            "limit": 256, "source": "legacy estimate (no runtime capacity file)"}
+            "limit": int(limit) if limit.isdigit() and int(limit) > 0 else None,
+            "source": "operator COVE_SLOT_LIMIT" if limit else "unpublished by running kitty"}
 
 
 def pty_error(usage):
@@ -48,7 +50,7 @@ def pty_error(usage):
 
 
 def spawn_error(ptys, slots, error="", timed_out=False):
-    if slots["used"] >= slots["limit"]:
+    if slots.get("limit") and slots["used"] >= slots["limit"]:
         return f"board full: {slots['used']} of {slots['limit']} slots; close termlings (review_termlings)"
     exhausted = (ptys.get("limit") and ptys.get("used") is not None
                  and ptys["used"] + 2 > ptys["limit"])

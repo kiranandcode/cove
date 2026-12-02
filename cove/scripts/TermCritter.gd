@@ -76,7 +76,6 @@ var iosurface_id := 0
 var _tex: ImageTexture
 var _size := Vector2i.ZERO
 var last_activity := 0.0
-var _activity_seq := -1
 var _last_seq := -1
 var _last_read_ms := 0   # when the rgba path last read a frame (see UNFOCUSED_READ_MS)
 var _last_head_ms := 0   # when poll() last read the header (see OFFSCREEN_HEAD_MS)
@@ -156,9 +155,9 @@ func poll() -> void:
 	var w := int(head.decode_u32(4))
 	var h := int(head.decode_u32(8))
 	var seq := int(head.decode_u32(12))
-	if seq != _activity_seq:
-		_activity_seq = seq
-		last_activity = Time.get_unix_time_from_system()
+	# Native kitty records PTY output, not render changes (cursor blink/resize).
+	if not page:
+		last_activity = float(head.decode_u32(60))
 	var flags := int(head.decode_u32(20))
 	var was_page := page
 	page = (flags & (FLAG_PAGE | FLAG_EMACS)) != 0

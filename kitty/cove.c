@@ -620,7 +620,7 @@ cove_publish_frame(OSWindow *os_window) {
     // Pull metadata from the active pane's Screen: pane id (so Godot can target
     // input with `@ --match id:<pane_id>`), grid size, and mouse-tracking state.
     uint64_t pane_id = os_window->id;
-    uint32_t cols = 0, rows = 0, mmode = 0, mproto = 0;
+    uint32_t cols = 0, rows = 0, mmode = 0, mproto = 0, last_output = 0;
     if (os_window->num_tabs) {
         Tab *tab = os_window->tabs + os_window->active_tab;
         if (tab->num_windows) {
@@ -628,6 +628,7 @@ cove_publish_frame(OSWindow *os_window) {
             pane_id = win->id;
             Screen *screen = win->render_data.screen;
             if (screen) {
+                last_output = screen->cove_last_output;
                 cols = screen->columns;
                 rows = screen->lines;
                 mmode = (uint32_t)screen->modes.mouse_tracking_mode;
@@ -651,6 +652,7 @@ cove_publish_frame(OSWindow *os_window) {
     hdr[11] = mproto;
     hdr[12] = iosurface_id;    // buffer A id (0 = pixels are in this file)
     hdr[13] = iosurface_id_b;  // buffer B id (double-buffering)
+    hdr[15] = last_output;    // Unix seconds; zero on older exporters
     hdr[14] = ready_index;     // which of A/B holds the latest complete frame
     __sync_synchronize();  // ensure pixels + dims are visible before seq bump
     hdr[3] = ++s->seq;

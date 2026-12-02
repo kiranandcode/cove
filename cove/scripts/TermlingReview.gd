@@ -1,36 +1,66 @@
-# User-only review surface. No RPC command grants approval.
+# Native review sheet. Python owns inventory, classification, archive and close.
+# Only explicit mouse/keyboard actions here create user approvals.
 extends CanvasLayer
 
 var directory := "/tmp/cove"
 var poll_resources := true
+var board: Node = null
 var _button: Button
 var _dialog: AcceptDialog
 var _rows: VBoxContainer
-var _report := {}
-var _elapsed := 15.0
-var _probe_pid := -1
+var _scroll: ScrollContainer
+var _header: Label
 var _feedback: Label
+var _report := {}
+var _facts: Array = []
+var _widgets: Array = []
+var _accepted := {}
+var _scopes := {}
+var _selected := 0
+var _elapsed := 15.0
+var _thumb_elapsed := 0.0
+var _probe_pid := -1
+var _apply_pid := -1
+var _result_path := ""
+var _applying := false
+var _apply_button: Button
 
 
 func _ready() -> void:
 	layer = 30
 	_button = Button.new()
-	_button.text = "Review termlings"
+	_button.text = "Review termlings · ⇧⌘R"
 	_button.position = Vector2(16, 56)
 	_button.pressed.connect(show_review)
 	add_child(_button)
 	_dialog = AcceptDialog.new()
-	_dialog.title = "Review termlings — approvals expire after 30 minutes"
-	_dialog.size = Vector2i(960, 700)
-	_dialog.ok_button_text = "Done"
+	_dialog.title = "Review termlings"
+	_dialog.exclusive = true
+	_dialog.ok_button_text = "Dismiss"
+	_dialog.window_input.connect(_key_input)
 	add_child(_dialog)
-	var scroll := ScrollContainer.new()
-	scroll.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	scroll.offset_bottom = -55
-	_dialog.add_child(scroll)
+	var content := VBoxContainer.new()
+	content.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	content.offset_bottom = -55
+	_dialog.add_child(content)
+	_header = Label.new()
+	content.add_child(_header)
+	var help := Label.new()
+	help.text = "j/k: select · space: accept/reject closing · Enter: apply · Esc: dismiss. No rows are preselected."
+	content.add_child(help)
+	_feedback = Label.new()
+	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	content.add_child(_feedback)
+	_apply_button = Button.new()
+	_apply_button.text = "Apply accepted closures"
+	_apply_button.pressed.connect(_apply)
+	content.add_child(_apply_button)
+	_scroll = ScrollContainer.new()
+	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	content.add_child(_scroll)
 	_rows = VBoxContainer.new()
 	_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.add_child(_rows)
+	_scroll.add_child(_rows)
 
 
 func _read(path: String) -> Dictionary:
@@ -38,110 +68,264 @@ func _read(path: String) -> Dictionary:
 	return parsed if parsed is Dictionary else {}
 
 
+func _write(path: String, data: Dictionary) -> bool:
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var file := FileAccess.open(path + ".tmp", FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(JSON.stringify(data))
+	file.close()
+	return DirAccess.rename_absolute(path + ".tmp", path) == OK
+
+
+func _counts(data: Dictionary) -> String:
+	var p: Dictionary = data.get("ptys", {})
+	var slots: Dictionary = data.get("slots", {})
+	return "PTYs %s / %s%s · board slots %s / %s" % [str(p.get("used", "?")), str(p.get("limit", "?")),
+		" — above 85%" if p.get("warning", false) else "", str(slots.get("used", "?")), str(slots.get("limit", "?"))]
+
+
 func _process(delta: float) -> void:
 	_elapsed += delta
+	_thumb_elapsed += delta
+	if _dialog.visible and _thumb_elapsed >= 0.25:
+		_thumb_elapsed = 0.0
+		_update_thumbnails()
+	if _applying and not OS.is_process_running(_apply_pid):
+		_applying = false
+		_apply_button.disabled = false
+		var result := _read(_result_path)
+		var messages: Array[String] = []
+		for item in result.get("results", []):
+			messages.append("%s: %s" % [item.get("session", ""),
+				"closed · archived at " + str(item.get("archive", "")) if item.get("closed", false) else "kept open · " + str(item.get("error", "unknown error"))])
+		_feedback.text = "\n".join(messages) if not messages.is_empty() else str(result.get("error", "Close worker failed. No success was confirmed."))
+		_accepted.clear()
+		_refresh_checks()
 	if _elapsed < 15.0:
 		return
 	_elapsed = 0.0
 	var resources := _read(directory + "/resources.json")
 	var p: Dictionary = resources.get("ptys", {})
-	var slots: Dictionary = resources.get("slots", {})
-	var warning := "⚠ " if p.get("warning", false) else ""
-	_button.text = "%sReview termlings · PTYs %s/%s · slots %s/%s" % [warning,
-		str(p.get("used", "?")), str(p.get("limit", "?")), str(slots.get("used", "?")), str(slots.get("limit", "?"))]
+	_button.text = ("⚠ " if p.get("warning", false) else "") + "Review termlings · " + _counts(resources)
 	_button.modulate = Color(1.0, 0.65, 0.3) if p.get("warning", false) else Color.WHITE
+	if _dialog.visible and not resources.is_empty():
+		_header.text = _counts(resources)
 	if poll_resources and (_probe_pid < 0 or not OS.is_process_running(_probe_pid)):
-		_probe_pid = OS.create_process("/usr/bin/env", ["python3", ProjectSettings.globalize_path("res://mcp/cove_review.py"), "--resources"])
+		_probe_pid = _worker(["--resources"])
 
 
-func _label(text: String) -> Label:
+func _worker(args: Array) -> int:
+	return OS.create_process("/usr/bin/env", ["python3", ProjectSettings.globalize_path("res://mcp/cove_review.py")] + args)
+
+
+func is_open() -> bool:
+	return _dialog != null and _dialog.visible
+
+
+func _label(text: String, parent: Node) -> Label:
 	var label := Label.new()
 	label.text = text
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	label.custom_minimum_size.x = 880
-	_rows.add_child(label)
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	parent.add_child(label)
 	return label
 
 
+func _git_text(fact: Dictionary) -> String:
+	var git: Dictionary = fact.get("git", {})
+	if git.get("repo") == false:
+		return "not a Git repository"
+	if git.get("repo") == null:
+		return "Git status unknown"
+	return "%s · %s unpushed" % ["uncommitted changes" if git.get("dirty", false) else "clean", str(git.get("unpushed", "unknown"))]
+
+
 func show_review() -> void:
+	if _applying:
+		_dialog.popup_centered()
+		return
 	for child in _rows.get_children():
 		_rows.remove_child(child)
 		child.queue_free()
+	_widgets.clear()
+	_facts.clear()
+	_accepted.clear()
+	_scopes.clear()
+	_selected = 0
 	_report = _read(directory + "/review-current.json")
-	if _report.is_empty():
-		_label("Ask Claude or Codex to run review_termlings. Nothing is closed by a proposal.")
-	else:
-		_label("Approve closing or reject each proposal below. The reviewing agent then calls close_termlings. Changed facts require a new review. Busy termlings cannot be closed here.")
-		_feedback = _label("")
-		for verdict in ["close", "keep", "check"]:
-			_label(verdict.to_upper())
-			var group := HBoxContainer.new()
-			_rows.add_child(group)
-			var accept := Button.new()
-			accept.text = "Approve clear close proposals" if verdict == "close" else "Accept group: keep open"
-			accept.pressed.connect(func(): _group_decide(verdict, "close" if verdict == "close" else "reject"))
-			group.add_child(accept)
-			var reject := Button.new()
-			reject.text = "Reject group closing"
-			reject.pressed.connect(func(): _group_decide(verdict, "reject"))
-			group.add_child(reject)
-			for fact in _report.get("inventory", []):
-				if fact.get("verdict") != verdict:
-					continue
-				_label("%s · %s · %s\n%s\n%s · last activity: %s" % [fact.get("name", ""), fact.get("session", ""), fact.get("host", ""), fact.get("reason", ""), fact.get("cwd", ""), str(fact.get("last_activity"))])
-				var details := Button.new()
-				details.text = "Show facts and screen"
-				details.pressed.connect(func():
-					var info := AcceptDialog.new()
-					info.title = str(fact.get("session", ""))
-					info.size = Vector2i(850, 600)
-					var text := TextEdit.new()
-					text.editable = false
-					text.text = JSON.stringify(fact, "  ")
-					text.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-					text.offset_bottom = -55
-					info.add_child(text)
-					add_child(info)
-					info.confirmed.connect(info.queue_free)
-					info.canceled.connect(info.queue_free)
-					info.popup_centered())
-				_rows.add_child(details)
-				var row := HBoxContainer.new()
-				_rows.add_child(row)
-				var close_button := Button.new()
-				close_button.text = "Close this termling (including dirty/uncertain work)" if fact.get("deterministic_verdict") != "close" else "Approve closing this termling"
-				close_button.disabled = fact.get("busy", false) or not fact.get("closable", false)
-				close_button.pressed.connect(func(): _decide(fact, "close", "individual"))
-				row.add_child(close_button)
-				var keep := Button.new()
-				keep.text = "Keep open / reject closing"
-				keep.pressed.connect(func(): _decide(fact, "reject", "individual"))
-				row.add_child(keep)
-	_dialog.popup_centered()
+	_header.text = _counts(_report)
+	_feedback.text = "Ask Claude or Codex to run review_termlings." if _report.is_empty() else "Approvals expire after 30 minutes. Changed facts require a new review."
+	for verdict in ["close", "check", "keep"]:
+		var group := HBoxContainer.new()
+		_rows.add_child(group)
+		_label(verdict.to_upper(), group)
+		var accept := Button.new()
+		accept.text = "Accept group: close clear cases" if verdict == "close" else "Accept group: keep open"
+		accept.pressed.connect(func(): _group_decide(verdict, "close" if verdict == "close" else "reject"))
+		group.add_child(accept)
+		var reject := Button.new()
+		reject.text = "Reject group closing"
+		reject.pressed.connect(func(): _group_decide(verdict, "reject"))
+		group.add_child(reject)
+		for fact in _report.get("inventory", []):
+			if fact.get("verdict") != verdict:
+				continue
+			_add_row(fact)
+	var viewport_size := get_viewport().get_visible_rect().size
+	_dialog.popup_centered(Vector2i(mini(1180, int(viewport_size.x * 0.9)), mini(850, int(viewport_size.y * 0.9))))
+
+
+func _add_row(fact: Dictionary) -> void:
+	var index := _facts.size()
+	_facts.append(fact)
+	var row := HBoxContainer.new()
+	row.custom_minimum_size.y = 110
+	_rows.add_child(row)
+	row.mouse_entered.connect(func(): _select(index))
+	var thumb := TextureRect.new()
+	thumb.custom_minimum_size = Vector2(160, 90)
+	thumb.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	thumb.mouse_filter = Control.MOUSE_FILTER_PASS
+	thumb.mouse_entered.connect(func(): _select(index))
+	row.add_child(thumb)
+	var text := VBoxContainer.new()
+	text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(text)
+	var title := _label("%s · %s · %s" % [fact.get("name", ""), fact.get("agent", "shell"), fact.get("project", "")], text)
+	title.mouse_filter = Control.MOUSE_FILTER_PASS
+	title.mouse_entered.connect(func(): _select(index))
+	var idle = fact.get("idle_seconds")
+	_label("%s · idle %s · %s" % [fact.get("host", ""), "unknown" if idle == null else "%d min" % int(float(idle) / 60.0), _git_text(fact)], text)
+	_label(str(fact.get("reason", "")), text)
+	var controls := HBoxContainer.new()
+	text.add_child(controls)
+	var check := CheckBox.new()
+	check.text = "Close this termling, including uncertain work" if fact.get("deterministic_verdict") != "close" else "Accept closing"
+	check.disabled = fact.get("busy", false) or not fact.get("closable", false)
+	check.toggled.connect(func(on): _set_accepted(index, on, "individual"))
+	controls.add_child(check)
+	var reject := Button.new()
+	reject.text = "Keep open"
+	reject.pressed.connect(func(): _set_accepted(index, false, "individual"))
+	controls.add_child(reject)
+	var details := Button.new()
+	details.text = "Facts / screen"
+	details.pressed.connect(func(): _show_facts(fact))
+	controls.add_child(details)
+	_widgets.append({"row": row, "thumb": thumb, "check": check})
+
+
+func _show_facts(fact: Dictionary) -> void:
+	var info := AcceptDialog.new()
+	info.title = str(fact.get("session", ""))
+	var text := TextEdit.new()
+	text.editable = false
+	text.text = JSON.stringify(fact, "  ")
+	text.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	text.offset_bottom = -55
+	info.add_child(text)
+	_dialog.add_child(info)
+	info.confirmed.connect(info.queue_free)
+	info.canceled.connect(info.queue_free)
+	info.popup_centered(Vector2i(850, 600))
+
+
+func _update_thumbnails() -> void:
+	if board == null:
+		return
+	for i in _widgets.size():
+		var widget: Dictionary = _widgets[i]
+		if not widget.row.get_global_rect().intersects(_scroll.get_global_rect()):
+			continue
+		var sprite = board.review_thumbnail(str(_facts[i].get("session", "")))
+		if sprite != null:
+			widget.thumb.texture = sprite.texture
+			widget.thumb.flip_v = sprite.flip_v
+			widget.thumb.material = sprite.material
+
+
+func _select(index: int) -> void:
+	if _facts.is_empty():
+		return
+	_selected = posmod(index, _facts.size())
+	for i in _widgets.size():
+		_widgets[i].row.modulate = Color(0.65, 0.85, 1.0) if i == _selected else Color.WHITE
+	_scroll.ensure_control_visible(_widgets[_selected].row)
+	if board != null:
+		board.review_highlight(str(_facts[_selected].get("session", "")))
+
+
+func _key_input(event: InputEvent) -> void:
+	if not (event is InputEventKey and event.pressed) or _applying:
+		return
+	match event.keycode:
+		KEY_J, KEY_DOWN: _select(_selected + 1)
+		KEY_K, KEY_UP: _select(_selected - 1)
+		KEY_SPACE:
+			if not _facts.is_empty():
+				_set_accepted(_selected, not _accepted.get(_facts[_selected].session, false), "individual")
+		KEY_ENTER, KEY_KP_ENTER: _apply()
+		_: return
+	_dialog.set_input_as_handled()
+
+
+func _set_accepted(index: int, on: bool, scope: String) -> void:
+	if _applying:
+		return
+	var fact: Dictionary = _facts[index]
+	if on and (fact.get("busy", false) or not fact.get("closable", false)):
+		return
+	_accepted[fact.session] = on
+	_scopes[fact.session] = scope
+	_refresh_checks()
+
+
+func _refresh_checks() -> void:
+	for i in _widgets.size():
+		_widgets[i].check.set_pressed_no_signal(_accepted.get(_facts[i].session, false))
 
 
 func _group_decide(verdict: String, decision: String) -> void:
-	for fact in _report.get("inventory", []):
+	for i in _facts.size():
+		var fact: Dictionary = _facts[i]
 		if fact.get("verdict") == verdict:
-			if decision == "close" and (fact.get("deterministic_verdict") != "close" or not fact.get("closable", false)):
+			if decision == "close" and fact.get("deterministic_verdict") != "close":
 				continue
-			_decide(fact, decision, "group")
+			_set_accepted(i, decision == "close", "group")
 
 
-func _decide(fact: Dictionary, decision: String, scope: String) -> void:
-	# Per-session files avoid merging concurrent decisions. Review/fact hashes
-	# prevent a later review or changed termling from inheriting this approval.
+func _decide(fact: Dictionary, decision: String, scope: String) -> bool:
 	var review_id := str(_report.get("review_id", ""))
 	var session := str(fact.get("session", ""))
-	if not review_id.is_valid_hex_number(false) or not session.begins_with("cove-") or not session.trim_prefix("cove-").is_valid_int():
+	if review_id.length() != 32 or not review_id.is_valid_hex_number(false) or not session.begins_with("cove-") or not session.trim_prefix("cove-").is_valid_int():
+		return false
+	return _write(directory + "/reviews/" + review_id + "." + session + ".approval.json", {
+		"review_id": review_id, "fingerprint": fact.get("fingerprint"), "decision": decision,
+		"scope": scope, "ts": Time.get_unix_time_from_system()})
+
+
+func _apply() -> void:
+	if _applying or _report.is_empty():
 		return
-	var path := directory + "/reviews/" + review_id + "." + session + ".approval.json"
-	DirAccess.make_dir_recursive_absolute(directory + "/reviews")
-	var file := FileAccess.open(path + ".tmp", FileAccess.WRITE)
-	if file == null:
+	var ids: Array[String] = []
+	for fact in _facts:
+		var accepted: bool = _accepted.get(fact.session, false)
+		if not _decide(fact, "close" if accepted else "reject", _scopes.get(fact.session, "individual")):
+			_feedback.text = "Could not save approvals; nothing was submitted."
+			return
+		if accepted:
+			ids.append(fact.session)
+	if ids.is_empty():
+		_feedback.text = "No closures accepted. All termlings remain open."
 		return
-	file.store_string(JSON.stringify({"review_id": review_id, "fingerprint": fact.get("fingerprint"),
-		"decision": decision, "scope": scope, "ts": Time.get_unix_time_from_system()}))
-	file.close()
-	if DirAccess.rename_absolute(path + ".tmp", path) == OK and _feedback != null:
-		_feedback.text = "%s: %s recorded. Ask the reviewing agent to close approved sessions." % [session, decision]
+	var request := directory + "/reviews/apply-" + str(Time.get_ticks_usec()) + ".json"
+	_result_path = request + ".result.json"
+	if not _write(request, {"ids": ids, "review_id": _report.review_id}):
+		_feedback.text = "Could not save close request."
+		return
+	_apply_pid = _worker(["--apply", request])
+	_applying = _apply_pid > 0
+	_apply_button.disabled = _applying
+	_feedback.text = "Archiving and rechecking accepted termlings…" if _applying else "Could not start close worker."

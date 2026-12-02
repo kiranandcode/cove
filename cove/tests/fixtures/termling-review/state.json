@@ -1,0 +1,8 @@
+{"terminals":[
+ {"id":1,"pane_id":1,"session":"cove-101","name":"finished","agent":"codex","busy":false,"attention":false,"cwd":"/project","last_activity":1000},
+ {"id":2,"pane_id":2,"session":"cove-102","name":"running","agent":"claude","busy":true,"attention":false,"cwd":"/project","last_activity":1000},
+ {"id":3,"pane_id":3,"session":"cove-103","name":"question","agent":"codex","busy":false,"attention":false,"cwd":"/project","last_activity":1000},
+ {"id":4,"pane_id":4,"session":"cove-104","name":"shell","agent":"shell","busy":false,"attention":false,"cwd":"/project","last_activity":1000},
+ {"id":5,"pane_id":5,"session":"cove-105","name":"limited","agent":"claude","busy":false,"attention":false,"cwd":"/project","last_activity":1000},
+ {"id":6,"pane_id":6,"session":"cove-106","name":"crash","agent":"codex","busy":false,"attention":false,"cwd":"/project","last_activity":1000}
+],"attention_queue":[]}
