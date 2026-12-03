@@ -166,3 +166,34 @@ exec sleep 300
 	stop(owner, syscall.SIGKILL, first)
 	stop(duplicate, syscall.SIGTERM, waitSSH("duplicate"))
 }
+
+// A client waiting for a slot re-reads max-bridges, so raising the limit admits it
+// without anyone else letting go.
+func TestWaitingClientSeesRaisedLimit(t *testing.T) {
+	home := attachHome(t, `echo $$ >> "$HOME/$CLIENT.pids"
+exec sleep 300
+`)
+	hosts := filepath.Join(home, ".config/cove-remote/hosts")
+	if err := os.WriteFile(hosts, []byte("host max-bridges 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pids := func(name string) []string {
+		data, _ := os.ReadFile(filepath.Join(home, name+".pids"))
+		return strings.Fields(string(data))
+	}
+	first := attachTestClient(t, home, "host", "s1", "first")
+	waitFor(t, "first ssh", func() bool { return len(pids("first")) != 0 })
+	second := attachTestClient(t, home, "host", "s2", "second")
+	time.Sleep(2100 * time.Millisecond)
+	if len(pids("second")) != 0 {
+		t.Fatal("ssh started past max-bridges 1")
+	}
+	if err := os.WriteFile(hosts, []byte("host max-bridges 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "second ssh after raising the limit", func() bool { return len(pids("second")) != 0 })
+	for _, cmd := range []*exec.Cmd{first, second} {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	}
+}

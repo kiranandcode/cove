@@ -72,14 +72,39 @@ func (c *client) lockSession() error {
 	return err
 }
 
+// waitBridgeSlot takes one of the host's max-bridges slots, waiting while all are
+// held. The limit is re-read on every pass, so raising max-bridges frees waiting
+// clients without a restart, and a wait is logged and shown once rather than silent.
 func (c *client) waitBridgeSlot() (*os.File, error) {
 	dir := filepath.Dir(c.sessionLock.Name())
+	told, badLimit := false, ""
 	for {
+		if n, err := bridgeLimit(c.host); err == nil {
+			c.maxBridges = n
+		} else if err.Error() != badLimit {
+			badLimit = err.Error()
+			c.logln("keeping max-bridges %d: %v", c.maxBridges, err)
+		}
 		for i := 0; i < c.maxBridges; i++ {
 			f, err := lockBridgeFile(filepath.Join(dir, fmt.Sprintf("slot-%d", i)), syscall.LOCK_NB)
 			if !errors.Is(err, syscall.EWOULDBLOCK) {
+				if told && err == nil {
+					c.logln("got a connection slot")
+				}
 				return f, err
 			}
+		}
+		if !told {
+			told = true
+			msg := fmt.Sprintf("all %d connection slots to %s are in use; waiting (raise it with a line "+
+				"\"%s max-bridges N\" in ~/.config/cove-remote/hosts)", c.maxBridges, c.host, c.host)
+			c.logln("%s", msg)
+			// Lift the prediction overlay around the line, as every other stdout write does.
+			c.outMu.Lock()
+			os.Stdout.Write(c.pred.clear())
+			fmt.Fprintf(os.Stdout, "\r\ncove-remote: %s\r\n", msg) // the tty is raw by now
+			os.Stdout.Write(c.pred.refresh(true))
+			c.outMu.Unlock()
 		}
 		time.Sleep(time.Second + rand.N(time.Second))
 	}
