@@ -715,7 +715,7 @@ class Image:
 
 TOOLS = [
     {"name": "review_termlings",
-     "description": "Inventory every termling without typing or focusing. Returns facts, close/keep/check proposals and PTY/board-slot usage. dry_run=true writes nothing; otherwise opens the native review sheet with thumbnails and keyboard/mouse approval. An agent may refine ONLY check proposals with decisions grounded in facts and their fingerprint. Proposals never approve closing.",
+     "description": "Inventory every termling without typing or focusing. Returns facts, close/keep/check proposals and PTY/board-slot usage. dry_run=true writes nothing; otherwise opens the docked review panel (also ⇧⌘R) with thumbnails and keyboard/mouse approval. An agent may refine ONLY check proposals with decisions grounded in facts and their fingerprint. Proposals never approve closing.",
      "inputSchema": {"type": "object", "properties": {
          "dry_run": {"type": "boolean", "default": False},
          "decisions": {"type": "array", "items": {"type": "object", "properties": {

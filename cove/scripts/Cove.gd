@@ -12049,7 +12049,10 @@ func _review_bar_fits() -> bool:
 func review_bottom_inset() -> float:
 	if _review_dock_w <= 0.0 or _bd_bar == null or not _bd_bar.is_visible_in_tree() or _review_bar_fits():
 		return 0.0
-	return _bd_bar.size.y + 14.0 + 8.0
+	var top := _bd_bar.size.y + 14.0 + 8.0
+	if _bd_hint != null and _bd_hint.visible and _bd_hint.text != "":
+		top = maxf(top, 80.0 + _bd_hint.size.y + 6.0)   # the keyboard hint rides above the bar
+	return top
 
 
 func review_dock(width: float) -> void:

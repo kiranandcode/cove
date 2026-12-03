@@ -73,10 +73,11 @@ var _refresh_button: Button
 var _age_label: Label
 var _age_tick_ms := 0
 const STALE_SECONDS := 600   # older than this, warn that closes will likely be refused
+const REFRESH_ON_OPEN_SECONDS := 120   # opening a review older than this takes a fresh one
 
 
 func _ready() -> void:
-	layer = 5   # above the board chrome (4), below rename/search/radial (5-6, built later)
+	layer = 4   # over the board chrome (also 4, built earlier); under rename (5) and search/radial (6)
 	_theme = _build_theme()
 	_load_settings()
 	_root = Control.new()
@@ -660,6 +661,11 @@ func show_review(take_keys := true) -> void:
 	_apply_width()
 	if not _applying:
 		_load_review()
+		# Closing re-checks facts against the review, and live agents' screens drift
+		# within minutes, so don't offer an old review: take a fresh one straight away.
+		var created = _report.get("created")
+		if created == null or Time.get_unix_time_from_system() - float(created) > REFRESH_ON_OPEN_SECONDS:
+			_refresh_review()
 
 
 func hide_review() -> void:
@@ -768,8 +774,15 @@ func _add_card(fact: Dictionary) -> void:
 	if str(fact.get("project", "")) != "":
 		meta.append(str(fact.project))
 	meta.append(_idle_text(fact))
-	if fact.get("git", {}).get("dirty", false):
+	var git: Dictionary = fact.get("git", {})
+	if git.get("dirty", false):
 		meta.append("uncommitted")
+	if int(git.get("unpushed", 0) if git.get("unpushed") != null else 0) > 0:
+		meta.append("%d unpushed" % int(git.unpushed))
+	if git.get("repo") == null:
+		meta.append("Git unknown")
+	if fact.get("remote", false):
+		meta.append(str(fact.get("host", "remote")))
 	_text(" · ".join(meta), "ReviewMuted", text)
 	_text(str(fact.get("reason", "")), "ReviewMuted", text)
 	var check: Button = _no_focus(Button.new())
@@ -1018,8 +1031,8 @@ func _group_decide(verdict: String, decision: String) -> void:
 
 
 func _press_apply() -> void:
-	if _applying or _report.is_empty():
-		return
+	if _applying or _refreshing() or _report.is_empty():
+		return   # (a refresh is about to replace these facts; Python would refuse)
 	if _selected_count() == 0:
 		_feedback.text = "No closures selected. All termlings remain open."
 		return

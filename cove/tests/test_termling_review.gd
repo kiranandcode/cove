@@ -4,8 +4,9 @@ const Review := preload("res://scripts/TermlingReview.gd")
 
 class TestReview extends Review:
 	var worker_args: Array = []
+	var running := false
 	func _worker_running(_pid: int) -> bool:
-		return false
+		return running
 	func _worker(args: Array, _quiet := false) -> int:
 		worker_args = args
 		return 99999999  # Never launch a close worker in this synthetic UI test.
@@ -66,6 +67,7 @@ func _run() -> void:
 	chord.keycode = KEY_R
 	panel._input(chord)
 	assert(panel.is_open() and panel._active)
+	assert(panel.worker_args == [], "Opening a review with no age (or an old one) takes a fresh one")
 	assert(panel._selected == -1 and panel._selected_count() == 0, "Opening selects and approves nothing")
 	panel._set_filter("all")
 	# The board stays usable beside the dock: a click on the board hands keys back,
@@ -134,6 +136,27 @@ func _run() -> void:
 	panel._update_age()
 	assert(panel._age_label.text.contains("refresh before closing"))
 	panel._accepted.clear()
+	# Busy work refuses selection; Enter can't apply while a refresh is replacing the facts.
+	panel._facts[0]["busy"] = true
+	panel._set_accepted(0, true, "individual")
+	assert(not panel._accepted.get("cove-1", false), "Busy termlings cannot be selected")
+	panel._facts[0]["busy"] = false
+	panel._set_accepted(1, true, "individual")
+	panel.running = true
+	panel._refresh_pid = 4242
+	panel.worker_args.clear()
+	key.keycode = KEY_ENTER
+	panel._key_input(key)
+	panel._key_input(key)
+	assert(not panel._confirming and panel.worker_args.is_empty(), "No apply while a refresh runs")
+	panel.running = false
+	panel._refresh_pid = -1
+	# A new review replaces the cards and drops every selection.
+	assert(panel._write(panel.directory + "/review-current.json", {"review_id": "0123456789abcdef0123456789abcdef", "created": Time.get_unix_time_from_system(), "inventory": [safe, dirty]}))
+	panel._report_mtime = -1
+	panel._next_report_check_ms = 0
+	panel._check_new_report(1)
+	assert(panel._selected_count() == 0 and panel._report.review_id.begins_with("0123"), "A new review clears selections")
 	panel._refresh_checks()
 	# Exercise the bound group button callback.
 	assert(panel._clear_btn.visible and panel._clear_btn.text == "Select clear cases (1)")

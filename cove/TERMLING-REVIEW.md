@@ -1,23 +1,37 @@
 # Termling review
 
-`review_termlings` inventories the board and opens a native Godot review sheet.
-It never types into a terminal, changes focus, or closes anything. Use
-`dry_run=true` to return the same inventory without publishing or opening UI.
+`review_termlings` inventories the board and opens the review panel, docked on
+the right edge of the Cove window. It never types into a terminal, changes focus,
+or closes anything. Use `dry_run=true` to return the same inventory without
+publishing or opening UI.
 
-The sheet also opens from **Shift+Cmd+R** (Shift+Ctrl+R) or **Review termlings**.
-Rows are grouped as **close**, **check**, **keep**. Each has a live thumbnail,
-name, agent, project, host, idle time, Git state, and an evidence-based reason.
-Hover or keyboard selection highlights that terminal on the board. It does not
-move the camera. Only thumbnails currently visible in the sheet are refreshed.
+**Shift+Cmd+R** (Shift+Ctrl+R) toggles the panel; the small tab on the right
+edge opens it too. Drag its inner edge to resize it. The board stays usable
+beside it: the panel takes the mouse only over itself, and the keyboard only
+after Shift+Cmd+R or a click on it (a click on the board hands keys back).
+Opened by an agent, it doesn't take the keyboard.
 
-- `j` / `k` or arrows select a row. Space accepts or rejects closing it.
-- Mouse checkboxes select individual closures. **Keep open** rejects one.
-- Group approval selects only deterministic, clear close cases. Uncommitted,
-  unpushed, or uncertain work requires an individual selection, even when an
-  agent proposes closing it. Busy terminals cannot be selected.
-- Enter or **Apply accepted closures** records consent and invokes the shared
-  Python closing implementation. No rows are preselected. Results show each
-  confirmed closure and its archive, or its error. Escape dismisses the sheet.
+Each termling is a card: live thumbnail, name, agent, project, idle time, Git
+state (uncommitted, unpushed, unknown), remote host, a keep/check/close pill and
+a one-line reason (hover for all facts, right-click for the raw record). Tabs
+filter **Check** (close and check proposals), **Keep** and **All**. Moving the
+selection flies the camera to that termling and highlights it; it never focuses
+the terminal or approves anything. Hiding the panel leaves the view where it is.
+
+- Up/Down (or `j`/`k`) move the selection. Space selects or deselects closing it.
+  The round toggle on a card does the same.
+- **Select clear cases** selects only deterministic, clear close cases.
+  Uncommitted, unpushed, or uncertain work requires an individual selection,
+  even when an agent proposes closing it. Busy terminals cannot be selected.
+- Enter or **Close N selected** asks once; a second press records consent and
+  invokes the shared Python closing implementation. Nothing is preselected.
+  Escape backs out of the confirm, or hides the panel.
+- Closing re-checks every fact against the review's fingerprint, and live
+  agents' screens change within minutes. So opening a review older than two
+  minutes takes a fresh one, the header shows the review's age (amber past ten
+  minutes), **Refresh review** takes one on demand, and every apply is followed
+  by a refresh. A refresh is a plain deterministic review: it drops an agent's
+  refined check proposals and clears selections.
 
 ## Agent workflow
 
@@ -26,7 +40,7 @@ move the camera. Only thumbnails currently visible in the sheet are refreshed.
    `decisions` array on a subsequent call. Each entry requires `id` (stable
    `cove-N` session), the record's `fingerprint`, `verdict`, and a one-line
    `reason` grounded in the returned facts. Changed facts reject refinements.
-3. The tool opens the sheet. The user selects closures and applies them.
+3. The tool opens the panel. The user selects closures and applies them.
    Alternatively, after UI consent, `close_termlings({"ids":["cove-N"]})`
    uses the same approvals and archive path. The MCP has no consent parameter.
 
@@ -120,7 +134,7 @@ After the user approves integration into the live checkout:
 
 1. Restart/reconnect agent MCP servers to load the Python modules and new tools.
 2. For **UI-only testing**, reload Godot with `cove/reload.sh`. This is enough for
-   the sheet, keyboard/mouse controls, thumbnails, resource warning, and shared
+   the panel, keyboard/mouse controls, thumbnails, resource warning, and shared
    Python Apply path. No kitty restart is needed for UI changes. Until native
    telemetry lands, supply the confirmed slot cap with `COVE_SLOT_LIMIT=1024`;
    activity missing from older exporters remains uncertain.
@@ -130,8 +144,8 @@ After the user approves integration into the live checkout:
    another cap increase. Confirm `capacity.json` names the current kitty PID.
 4. Sync repository skill docs to installed skill locations through the usual
    skill installation workflow. Installed live skills were not edited here.
-5. Call `review_termlings`; inspect groups and thumbnails, test j/k/space, and
-   verify hover highlights. Dismiss without Apply to test without closures.
+5. Call `review_termlings`; inspect cards and thumbnails, test Up/Down/space, and
+   verify the camera follows the selection. Dismiss without Apply to test without closures.
    Test archival/closing only on an explicitly selected disposable termling.
 
 ## Validation

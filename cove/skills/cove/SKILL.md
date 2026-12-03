@@ -36,7 +36,7 @@ error if you aren't in one.
   host/cwd/project, busy state and output/hook time, notification, lineage,
   screen tail, Git changes/unpushed commits, and agent ending. Returns inventory,
   close/check/keep proposals, PTY usage and board-slot usage. By default opens a
-  native review sheet; `dry_run=true` writes nothing and opens nothing.
+  docked review panel (⇧⌘R toggles it); `dry_run=true` writes nothing and opens nothing.
 - Deterministic rules handle clear cases. Refine only `check` records through
   `decisions=[{id: "cove-N", fingerprint, verdict, reason}]`. Copy the returned
   fingerprint and ground the one-line reason in the facts. New output/work
