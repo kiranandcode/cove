@@ -67,6 +67,12 @@ var _apply_pid := -1
 var _result_path := ""
 var _applying := false
 var _warning := false
+var _refresh_pid := -1
+var _apply_summary := ""    # kept on screen across the refresh that follows an apply
+var _refresh_button: Button
+var _age_label: Label
+var _age_tick_ms := 0
+const STALE_SECONDS := 600   # older than this, warn that closes will likely be refused
 
 
 func _ready() -> void:
@@ -280,6 +286,7 @@ func _build_dock() -> void:
 	_close_x = _button("✕", "ReviewGhost", title_row, func(): hide_review())
 	_close_x.tooltip_text = "Hide (⇧⌘R or Esc)"
 	_counts_label = _text("", "ReviewMuted", head)
+	_age_label = _text("", "ReviewMuted", head)
 	var tabs_box := PanelContainer.new()
 	tabs_box.theme_type_variation = "ReviewTabs"
 	head.add_child(tabs_box)
@@ -296,6 +303,8 @@ func _build_dock() -> void:
 	_tabs.check.tooltip_text = "Proposed close or check: the ones that need your look"
 	var tools := HBoxContainer.new()
 	head.add_child(tools)
+	_refresh_button = _button("↻ Refresh review", "ReviewGhost", tools, _refresh_review)
+	_refresh_button.tooltip_text = "Take a fresh inventory. Closing re-checks every fact against the review,\nso a stale review gets its closes refused."
 	_clear_btn = _button("Select clear cases", "ReviewGhost", tools, func(): _group_decide("close", "close"))
 	_clear_btn.tooltip_text = "Selects only termlings proposed for closing with clean, certain state.\nUncommitted or uncertain work must be selected one by one."
 	_unselect_btn = _button("Clear selection", "ReviewGhost", tools, func(): _group_decide("", "reject"))
@@ -475,13 +484,44 @@ func _tick_resources(now_ms: int) -> void:
 		_counts_label.tooltip_text = "Could not start resource probe; retrying in 15 seconds."
 
 
-func _worker(args: Array) -> int:
+func _worker(args: Array, quiet := false) -> int:
 	# Godot can inherit a GUI PATH with no usable python3. Use the system
 	# interpreter explicitly and retain startup errors instead of losing them.
+	# quiet: drop stdout (a full review prints megabytes of JSON), keep errors.
 	return OS.create_process("/usr/bin/env", ["KITTY_COVE_DIR=" + directory,
 		"COVE_REVIEW_LOG=" + directory + "/review-worker.log", "/bin/sh", "-c",
-		'exec "$@" >>"$COVE_REVIEW_LOG" 2>&1', "cove-review", "/usr/bin/python3",
-		ProjectSettings.globalize_path("res://mcp/cove_review.py")] + args)
+		'exec "$@" >/dev/null 2>>"$COVE_REVIEW_LOG"' if quiet else 'exec "$@" >>"$COVE_REVIEW_LOG" 2>&1',
+		"cove-review", "/usr/bin/python3", ProjectSettings.globalize_path("res://mcp/cove_review.py")] + args)
+
+
+# A fresh, non-dry inventory: cove_review.py with no flags writes a new
+# review-current.json (proposals only, nothing approved), which replaces the cards.
+func _refresh_review() -> void:
+	if _applying or _refreshing():
+		return
+	_refresh_pid = _worker([], true)
+	if _refresh_pid <= 0:
+		_feedback.text = "Could not start the review worker."
+	elif _apply_summary == "":
+		_feedback.text = "Taking a fresh inventory…"
+	_refresh_checks()
+
+
+func _refreshing() -> bool:
+	return _refresh_pid > 0 and _worker_running(_refresh_pid)
+
+
+func _update_age() -> void:
+	var created = _report.get("created")
+	if created == null:
+		_age_label.text = ""
+		return
+	var age := int(Time.get_unix_time_from_system() - float(created))
+	var clock := Time.get_time_string_from_unix_time(int(float(created)) + int(Time.get_time_zone_from_system().bias) * 60).substr(0, 5)
+	var stale := age > STALE_SECONDS
+	_age_label.text = "Review from %s · %s old%s" % [clock, "%d min" % int(age / 60.0) if age >= 60 else "<1 min",
+		" — refresh before closing" if stale else ""]
+	_age_label.theme_type_variation = "ReviewWarn" if stale else "ReviewMuted"
 
 
 func _process(delta: float) -> void:
@@ -497,17 +537,45 @@ func _process(delta: float) -> void:
 			_thumb_elapsed = 0.0
 			_update_thumbnails()
 		_check_new_report(Time.get_ticks_msec())
+		if Time.get_ticks_msec() >= _age_tick_ms:
+			_age_tick_ms = Time.get_ticks_msec() + 1000
+			_update_age()
+	if _refresh_pid > 0 and not _worker_running(_refresh_pid):
+		_refresh_pid = -1
+		var before := str(_report.get("review_id", ""))
+		_next_report_check_ms = 0
+		_check_new_report(Time.get_ticks_msec())
+		if str(_report.get("review_id", "")) == before:
+			_feedback.text = "The review worker finished without a new review; see " + directory + "/review-worker.log"
+		_refresh_checks()
 	if _applying and not _worker_running(_apply_pid):
 		_applying = false
 		var result := _read(_result_path)
 		var messages: Array[String] = []
+		var closed := 0
+		var changed := 0
 		for item in result.get("results", []):
+			if item.get("closed", false):
+				closed += 1
+			elif str(item.get("error", "")).contains("facts changed"):
+				changed += 1
 			messages.append("%s: %s" % [item.get("session", ""),
 				"closed · archived at " + str(item.get("archive", "")) if item.get("closed", false) else "closure not confirmed · " + str(item.get("error", "unknown error"))])
-		_feedback.text = "\n".join(messages) if not messages.is_empty() else str(result.get("error", "Close worker failed. No success was confirmed."))
-		_feedback.tooltip_text = _feedback.text
+		var failed := messages.size() - closed
+		if messages.is_empty():
+			_feedback.text = str(result.get("error", "Close worker failed. No success was confirmed."))
+		else:
+			var summary := "Closed %d of %d." % [closed, messages.size()]
+			if changed > 0:
+				summary += " %d not closed: their facts changed since this review (activity, screen or Git). Refreshing — check them and select again." % changed
+			elif failed > 0:
+				summary += " %d not closed — hover for why." % failed
+			_feedback.text = summary
+			_apply_summary = summary
+		_feedback.tooltip_text = "\n".join(messages)
 		_accepted.clear()
 		_refresh_checks()
+		_refresh_review()   # show what's really left, with facts the next close will match
 	_tick_resources(Time.get_ticks_msec())
 
 
@@ -525,7 +593,8 @@ func _check_new_report(now_ms: int) -> void:
 	if str(_read(path).get("review_id", "")) != had:
 		_load_review()
 		if had != "":
-			_feedback.text = "A new review arrived; selections were cleared."
+			_feedback.text = (_apply_summary + " " if _apply_summary != "" else "") + "Fresh review loaded. Selections were cleared; select again."
+			_apply_summary = ""
 	_report_mtime = mtime
 
 
@@ -624,6 +693,7 @@ func _load_review() -> void:
 		for fact in _report.get("inventory", []):
 			if fact.get("verdict") == verdict:
 				_add_card(fact)
+	_update_age()
 	_set_filter(_filter)
 
 
@@ -921,7 +991,9 @@ func _refresh_checks() -> void:
 	_clear_btn.text = "Select clear cases (%d)" % clear
 	_unselect_btn.visible = n > 0
 	_selected_label.text = "%d selected" % n
-	_apply_button.disabled = n == 0 or _applying
+	_apply_button.disabled = n == 0 or _applying or _refreshing()
+	_refresh_button.disabled = _applying or _refreshing()
+	_refresh_button.text = "↻ Refreshing…" if _refreshing() else "↻ Refresh review"
 	if _applying:
 		_apply_button.text = "Closing…"
 	elif _confirming:

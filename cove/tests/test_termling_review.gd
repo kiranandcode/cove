@@ -6,7 +6,7 @@ class TestReview extends Review:
 	var worker_args: Array = []
 	func _worker_running(_pid: int) -> bool:
 		return false
-	func _worker(args: Array) -> int:
+	func _worker(args: Array, _quiet := false) -> int:
 		worker_args = args
 		return 99999999  # Never launch a close worker in this synthetic UI test.
 
@@ -124,7 +124,15 @@ func _run() -> void:
 	var approval := panel._read(prefix + ".cove-2.approval.json")
 	assert(approval.scope == "individual" and approval.decision == "close")
 	assert(panel._read(prefix + ".cove-1.approval.json").decision == "reject")
-	panel._applying = false
+	# Python refuses a close whose facts drifted since the review: say so plainly
+	# and take a fresh inventory instead of leaving the stale sheet up.
+	assert(panel._write(panel._result_path, {"results": [{"session": "cove-2", "closed": false, "error": "missing approval or facts changed"}]}))
+	panel._process(0.0)
+	assert(not panel._applying and panel._feedback.text.contains("facts changed since this review"), panel._feedback.text)
+	assert(panel.worker_args == [], "A refused close triggers a fresh review")
+	panel._report["created"] = Time.get_unix_time_from_system() - 3600
+	panel._update_age()
+	assert(panel._age_label.text.contains("refresh before closing"))
 	panel._accepted.clear()
 	panel._refresh_checks()
 	# Exercise the bound group button callback.
