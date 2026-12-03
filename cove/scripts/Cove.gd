@@ -325,6 +325,11 @@ func _ready() -> void:
 	_termling_review = preload("res://scripts/TermlingReview.gd").new()
 	_termling_review.board = self
 	add_child(_termling_review)
+	# Built after _scale_ui_layers, so join the scaled UI roots by hand.
+	var review_root: Control = _termling_review.ui_root()
+	review_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_ui_roots.append(review_root)
+	_bd_apply_ui_scale()
 
 
 func _set_window_icon() -> void:
@@ -1130,13 +1135,10 @@ func _order_by_proximity(from_id: int) -> Array:
 # _unhandled_input). Accept Cmd+N or Ctrl+N.
 func _input(event: InputEvent) -> void:
 	_wake_fps()
-	if _termling_review != null:
-		if _termling_review.is_open():
-			return
-		if event is InputEventKey and event.pressed and event.shift_pressed and (event.meta_pressed or event.ctrl_pressed) and event.keycode == KEY_R:
-			_termling_review.show_review()
-			get_viewport().set_input_as_handled()
-			return
+	# The review dock handles ⇧⌘R itself (its _input runs first). The board stays
+	# live beside it: only the pointer over the dock, or keys while it has them, skip us.
+	if _termling_review != null and _termling_review.owns_event(event):
+		return
 	if _target_id != -1 and _target_input(event):
 		get_viewport().set_input_as_handled()
 		return
@@ -1359,7 +1361,7 @@ func _drag_bytes(t, cell: Vector2i, phase: int) -> PackedByteArray:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if _termling_review != null and _termling_review.is_open():
+	if _termling_review != null and _termling_review.owns_event(event):
 		return
 	if event is InputEventMouseButton:
 		# A click out in the world (not on a marker) takes over from the radial jump.
@@ -3094,7 +3096,7 @@ func _exec_command(c: Dictionary) -> String:
 			_next_report_poll_ms = 0
 			_poll_reports()
 		"review_open":
-			_termling_review.show_review()
+			_termling_review.show_review(false)   # an agent opening it doesn't take the keyboard
 		"rename":
 			var g := _find(int(c.get("id", -1)))
 			if g == null:
@@ -8782,6 +8784,11 @@ func _bd_apply_ui_scale() -> void:
 		root.scale = Vector2(s, s)
 		root.position = Vector2.ZERO
 		root.size = get_viewport().get_visible_rect().size / s
+	# The board chrome (toolbar, toasts) centres in what the review dock leaves free.
+	if _review_bar_fits():
+		_bd_ui_root.size.x = maxf(0.0, _bd_ui_root.size.x - _review_dock_w)
+	if _termling_review != null:
+		_termling_review.set_ui_scale(s)
 	if _bd_menu:
 		_bd_menu.content_scale_factor = s
 
@@ -12005,6 +12012,56 @@ func review_thumbnail(session: String):
 			terminal.force_read = prior
 			return terminal.screen
 	return null
+
+
+# The review dock moved its selection to this termling: fly the camera so it sits
+# centred in the part of the window left of the dock (dock_left, in viewport px),
+# fitted to that space. Only the view moves: focus and keyboard stay where they are.
+func review_focus(session: String, dock_left: float) -> void:
+	review_highlight(session)
+	var g := _find_by_session(session)
+	if g == null or _present_id != -1:
+		return   # present mode glues the camera to the presented termling
+	var vp := get_viewport().get_visible_rect().size
+	var room := clampf(dock_left, vp.x * 0.25, vp.x)
+	var on: Vector2 = g.terminal.onscreen_size()   # world size, as in _fit_zoom_for
+	var z := _cam.zoom.x
+	if on.x > 0.0 and on.y > 0.0:
+		z = clampf(minf(room / on.x, vp.y / on.y) * VIEW_FILL, MIN_ZOOM, PRESENT_MAX_ZOOM)
+	_tracking_id = -1   # otherwise tracking would pull the camera back to the old one
+	_fly_to_point(g.terminal.global_position + Vector2((vp.x - room) * 0.5 / z, 0.0), z)
+
+
+# Keep the top-right HUDs (notifications, voice mode) clear of the docked review
+# panel; width is in UI units (both live under the same scaled UI root).
+var _review_dock_w := 0.0
+
+# Does the board's bottom tool bar fit in the strip the review dock leaves free?
+# If not, it stays centred in the whole window and the dock stops above it.
+func _review_bar_fits() -> bool:
+	if _bd_bar == null or _bd_ui_scale <= 0.0:
+		return true
+	var free := get_viewport().get_visible_rect().size.x / _bd_ui_scale - _review_dock_w
+	return free >= _bd_bar.get_combined_minimum_size().x + 48.0
+
+
+# How far up the review dock must stop to clear the tool bar (UI units), or 0.
+func review_bottom_inset() -> float:
+	if _review_dock_w <= 0.0 or _bd_bar == null or not _bd_bar.is_visible_in_tree() or _review_bar_fits():
+		return 0.0
+	return _bd_bar.size.y + 14.0 + 8.0
+
+
+func review_dock(width: float) -> void:
+	_review_dock_w = width
+	_bd_apply_ui_scale()
+	if _panel_vbox != null:
+		var panel := _panel_vbox.get_parent() as Control
+		panel.offset_left = -320 - width
+		panel.offset_right = -16 - width
+	if _voice != null and _voice.get("_hud") != null:
+		_voice._hud.offset_right = -width
+		_voice._hud.queue_redraw()
 
 
 func review_highlight(session: String) -> void:

@@ -10,6 +10,20 @@ class TestReview extends Review:
 		worker_args = args
 		return 99999999  # Never launch a close worker in this synthetic UI test.
 
+class FakeBoard extends Node:
+	var focused: Array = []
+	var dock_widths: Array = []
+	func review_focus(session: String, _dock_left: float) -> void:
+		focused.append(session)
+	func review_highlight(_session: String) -> void:
+		pass
+	func review_thumbnail(_session: String):
+		return null
+	func review_dock(width: float) -> void:
+		dock_widths.append(width)
+	func review_bottom_inset() -> float:
+		return 0.0
+
 func _init() -> void:
 	call_deferred("_run")
 
@@ -18,18 +32,22 @@ func _run() -> void:
 	var panel := TestReview.new()
 	panel.directory = "/tmp/cove-review-ui-test-" + str(OS.get_process_id())
 	panel.poll_resources = false
+	panel.settings_path = panel.directory + "/panel.cfg"
 	assert(panel._write(panel.directory + "/capacity.json", {"pid": 700, "used": 261, "limit": 1024}))
 	var pid_file := FileAccess.open(panel.directory + "/kitty.pid", FileAccess.WRITE)
 	pid_file.store_string("700")
 	pid_file.close()
+	var board := FakeBoard.new()
+	panel.board = board
+	root.add_child(board)
 	root.add_child(panel)
-	assert(panel._button.text.contains("board slots 261 / 1024"), "Show kitty capacity before the worker finishes")
+	assert(panel._counts_label.text.contains("board slots 261 / 1024"), "Show kitty capacity before the worker finishes")
 	panel.poll_resources = true
 	panel._tick_resources(0)
 	assert(panel.worker_args == ["--resources"])
 	assert(panel._write(panel.directory + "/resources.json", {"ptys": {"used": 522, "limit": 999}}))
 	panel._tick_resources(1)
-	assert(panel._button.text.contains("PTYs 522 / 999"), "Refresh on completion, not after another interval")
+	assert(panel._counts_label.text.contains("PTYs 522 / 999"), "Refresh on completion, not after another interval")
 	panel.worker_args.clear()
 	panel._tick_resources(15000)
 	assert(panel.worker_args == ["--resources"], "Poll by wall time even if no frame delta accumulated")
@@ -39,24 +57,66 @@ func _run() -> void:
 	var safe := {"session": "cove-1", "fingerprint": "a", "verdict": "close", "deterministic_verdict": "close", "closable": true, "busy": false}
 	var dirty := {"session": "cove-2", "fingerprint": "b", "verdict": "close", "deterministic_verdict": "check", "closable": true, "busy": false}
 	assert(panel._write(panel.directory + "/review-current.json", {"review_id": review_id, "inventory": [safe, dirty]}))
-	panel.show_review()
-	assert(panel._dialog.visible)
+	assert(not panel.is_open())
+	# ⇧⌘R toggles the dock open and gives it the keyboard.
+	var chord := InputEventKey.new()
+	chord.pressed = true
+	chord.shift_pressed = true
+	chord.meta_pressed = true
+	chord.keycode = KEY_R
+	panel._input(chord)
+	assert(panel.is_open() and panel._active)
+	assert(panel._selected == -1 and panel._selected_count() == 0, "Opening selects and approves nothing")
+	panel._set_filter("all")
+	# The board stays usable beside the dock: a click on the board hands keys back,
+	# and a drag that starts on the board keeps its events even over the dock.
+	var dock_point := panel._dock.get_global_rect().get_center()
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = Vector2(20, 20)
+	panel._input(click)
+	assert(not panel._active and panel.is_open())
+	var motion := InputEventMouseMotion.new()
+	motion.position = dock_point
+	assert(not panel.owns_event(motion), "A board drag keeps its events over the dock")
+	click.pressed = false
+	click.position = dock_point
+	assert(not panel.owns_event(click))
+	panel._end_board_press()
+	assert(panel.owns_event(motion), "Pointer over the dock belongs to the dock")
+	click.pressed = true
+	panel._input(click)
+	assert(panel._active, "Clicking the dock gives it the keyboard")
 	panel._group_decide("close", "close")
 	assert(panel._accepted.get("cove-1", false))
 	assert(not panel._accepted.get("cove-2", false), "Group selection must skip dirty/uncertain work")
 	var prefix := panel.directory + "/reviews/" + review_id
 	assert(not FileAccess.file_exists(prefix + ".cove-1.approval.json"), "Selecting is not applying")
-	# Actual keyboard navigation: j selects the second row, space accepts it individually.
+	# Actual keyboard navigation: down twice reaches the second card (moving never
+	# approves), space accepts it individually.
 	var key := InputEventKey.new()
 	key.pressed = true
-	key.keycode = KEY_J
+	key.keycode = KEY_DOWN
+	panel._key_input(key)
 	panel._key_input(key)
 	assert(panel._selected == 1)
+	assert(not panel._accepted.get("cove-2", false), "Moving the selection approves nothing")
+	assert(board.focused == ["cove-1", "cove-2"], "Each selection move shows that termling on the board")
+	assert(board.dock_widths[-1] > 0.0, "The board is told the dock's width")
 	key.keycode = KEY_SPACE
 	panel._key_input(key)
 	assert(panel._accepted.get("cove-2", false))
 	panel._set_accepted(0, false, "individual")
+	# Enter asks first; Esc backs out of the confirm without closing the dock.
 	key.keycode = KEY_ENTER
+	panel._key_input(key)
+	assert(panel._confirming and not "--apply" in panel.worker_args, "Enter asks before applying")
+	key.keycode = KEY_ESCAPE
+	panel._key_input(key)
+	assert(not panel._confirming and panel.is_open())
+	key.keycode = KEY_ENTER
+	panel._key_input(key)
 	panel._key_input(key)
 	assert(panel.worker_args[0] == "--apply")
 	var request := panel._read(panel.worker_args[1])
@@ -65,22 +125,33 @@ func _run() -> void:
 	assert(approval.scope == "individual" and approval.decision == "close")
 	assert(panel._read(prefix + ".cove-1.approval.json").decision == "reject")
 	panel._applying = false
-	# Exercise bound group button callbacks.
-	var invoked := false
-	for child in panel._rows.get_children():
-		if child is HBoxContainer:
-			for button in child.get_children():
-				if button is Button and button.text == "Accept group: close clear cases":
-					button.pressed.emit()
-					invoked = true
-	assert(invoked and panel._scopes["cove-1"] == "group")
+	panel._accepted.clear()
+	panel._refresh_checks()
+	# Exercise the bound group button callback.
+	assert(panel._clear_btn.visible and panel._clear_btn.text == "Select clear cases (1)")
+	panel._clear_btn.pressed.emit()
+	assert(panel._scopes["cove-1"] == "group" and not panel._accepted.get("cove-2", false))
+	# Filter tabs: "check" holds close+check proposals, "keep" none here.
+	panel._set_filter("keep")
+	assert(not panel._widgets[0].row.visible and panel._empty.visible)
+	panel._set_filter("check")
+	assert(panel._widgets[0].row.visible and panel._widgets[1].row.visible)
+	# Esc (and ⇧⌘R) hide the dock again.
+	key.keycode = KEY_ESCAPE
+	panel._key_input(key)
+	assert(not panel.is_open())
+	panel._input(chord)
+	assert(panel.is_open())
+	panel._input(chord)
+	assert(not panel.is_open())
 	for file in DirAccess.get_files_at(panel.directory + "/reviews"):
 		DirAccess.remove_absolute(panel.directory + "/reviews/" + file)
 	DirAccess.remove_absolute(panel.directory + "/reviews")
-	for resource in ["review-current.json", "capacity.json", "kitty.pid", "resources.json"]:
+	for resource in ["review-current.json", "capacity.json", "kitty.pid", "resources.json", "panel.cfg"]:
 		DirAccess.remove_absolute(panel.directory + "/" + resource)
 	DirAccess.remove_absolute(panel.directory)
 	panel.queue_free()
+	board.queue_free()
 	await process_frame
-	print("Termling review UI passed: group exclusion, individual consent, keyboard, apply, button callbacks")
+	print("Termling review UI passed: toggle, no preselection, group exclusion, individual consent, keyboard, confirm, apply, filters")
 	quit()
