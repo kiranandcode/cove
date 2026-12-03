@@ -180,8 +180,12 @@ predating the call. Reports now have a separate delivery pump and durable
 receipts. Live testing also found that the parent's scrolled viewport hid its
 current prompt; delivery checks the underlying buffer without scrolling it.
 The lead confirmed receipt of `cb2ff31c69bb74f607cdc4d5f017d487`, also verified in
-its Claude transcript. Eight new Python report tests and the resource-poll UI
+its Claude transcript. Nine new Python report tests and the resource-poll UI
 regressions pass, alongside the existing 24 review tests.
 
 Only the two new review sections were merged into the installed skill versions,
 with their existing content preserved (skills commit `de40e2b`).
+
+Long reports are recorded by Claude inside a `pasted_content` wrapper. The
+receipt checker recognises that wrapper within real user-message records;
+final report `38393294b2c655056fbb99f648460756` exercised this path live.

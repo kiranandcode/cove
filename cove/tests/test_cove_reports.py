@@ -85,6 +85,12 @@ class ReportsTest(unittest.TestCase):
         self.transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": marker}]}}))
         self.assertFalse(reports.confirmed(self.transcript, marker))
 
+    def test_long_paste_transcript_wrapper_confirms_delivery(self):
+        marker = "[cove report " + "a" * 32 + "]"
+        text = '\n\n<pasted_content id="caee">\n' + marker + ' long report\n</pasted_content id="caee">'
+        self.transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": text}}))
+        self.assertTrue(reports.confirmed(self.transcript, marker))
+
     def test_old_server_new_reports_are_discovered_without_replaying_history(self):
         self.messages.append({"from": "cove-2", "text": "historical"})
         reports.discover(self.root)

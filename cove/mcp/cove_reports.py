@@ -81,8 +81,12 @@ def confirmed(transcript, marker):
             continue
         content = message.get("content", "")
         texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-        if any(t.startswith(marker) for t in texts):
-            return True
+        for text in texts:
+            # Claude wraps long bracketed pastes in its transcript. This is
+            # still an actual user message, not an unsubmitted input buffer.
+            text = re.sub(r'^\s*<pasted_content(?:\s+id="[^"]+")?>\s*', "", text, count=1)
+            if text.lstrip().startswith(marker):
+                return True
     return False
 
 
