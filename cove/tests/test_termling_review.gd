@@ -59,6 +59,8 @@ func _run() -> void:
 	var dirty := {"session": "cove-2", "fingerprint": "b", "verdict": "close", "deterministic_verdict": "check", "closable": true, "busy": false}
 	assert(panel._write(panel.directory + "/review-current.json", {"review_id": review_id, "inventory": [safe, dirty]}))
 	assert(not panel.is_open())
+	assert(board.dock_widths.size() > 0 and board.dock_widths.max() == 0.0, "A hidden dock never tells the board it's open")
+	assert(not panel._edge.visible, "No resize strip while hidden")
 	# ⇧⌘R toggles the dock open and gives it the keyboard.
 	var chord := InputEventKey.new()
 	chord.pressed = true
@@ -90,6 +92,15 @@ func _run() -> void:
 	click.pressed = true
 	panel._input(click)
 	assert(panel._active, "Clicking the dock gives it the keyboard")
+	panel._active = false
+	var wheel := InputEventMouseButton.new()
+	wheel.button_index = MOUSE_BUTTON_WHEEL_DOWN
+	wheel.pressed = true
+	wheel.position = dock_point
+	panel._input(wheel)
+	panel._dock_input(wheel)
+	assert(not panel._active, "Scrolling the dock doesn't take the keyboard from a terminal")
+	panel._active = true
 	panel._group_decide("close", "close")
 	assert(panel._accepted.get("cove-1", false))
 	assert(not panel._accepted.get("cove-2", false), "Group selection must skip dirty/uncertain work")
@@ -132,6 +143,12 @@ func _run() -> void:
 	panel._process(0.0)
 	assert(not panel._applying and panel._feedback.text.contains("facts changed since this review"), panel._feedback.text)
 	assert(panel.worker_args == [], "A refused close triggers a fresh review")
+	panel._refresh_pid = -1
+	panel._applying = true
+	assert(panel._write(panel._result_path, {"results": [{"session": "cove-1", "closed": false, "error": "missing approval or facts changed"}, {"session": "cove-2", "closed": false, "error": "archive failed"}]}))
+	panel._process(0.0)
+	assert(panel._feedback.text.contains("facts changed") and panel._feedback.text.contains("1 not closed for other reasons"), panel._feedback.text)
+	assert(panel._feedback.tooltip_text.contains("archive failed"))
 	panel._report["created"] = Time.get_unix_time_from_system() - 3600
 	panel._update_age()
 	assert(panel._age_label.text.contains("refresh before closing"))
@@ -149,8 +166,18 @@ func _run() -> void:
 	panel._key_input(key)
 	panel._key_input(key)
 	assert(not panel._confirming and panel.worker_args.is_empty(), "No apply while a refresh runs")
+	# Our own refresh's review_open can't reopen a dock the user hid.
+	panel.hide_review()
+	panel.show_review(false)
+	assert(not panel.is_open(), "A background refresh never reopens the dock")
+	panel.show_review()
 	panel.running = false
-	panel._refresh_pid = -1
+	# A refresh whose review the 1 s poll already loaded still counts as a success.
+	panel._refresh_from_id = "abcdef0123456789abcdef0123456789"
+	assert(panel._write(panel.directory + "/review-current.json", {"review_id": "fedcba9876543210fedcba9876543210", "created": Time.get_unix_time_from_system(), "inventory": [safe, dirty]}))
+	panel._load_review()
+	panel._process(0.0)
+	assert(panel._refresh_pid == -1 and not panel._feedback.text.contains("without a new review"), panel._feedback.text)
 	# A new review replaces the cards and drops every selection.
 	assert(panel._write(panel.directory + "/review-current.json", {"review_id": "0123456789abcdef0123456789abcdef", "created": Time.get_unix_time_from_system(), "inventory": [safe, dirty]}))
 	panel._report_mtime = -1

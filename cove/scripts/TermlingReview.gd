@@ -48,7 +48,9 @@ var _hint: Label
 var _apply_button: Button
 var _width := WIDTH_DEFAULT
 var _dragging_edge := false
-var _board_press := false   # a press began on the board: it gets the whole drag, even over the dock
+var _board_button := MOUSE_BUTTON_NONE   # a press began on the board: it gets the whole drag, even over the dock
+var _refresh_from_id := ""  # review_id when the running refresh started
+var _ui_scale := 0.0
 var _active := false        # the dock has the keyboard (opened by ⇧⌘R, or clicked)
 var _confirming := false    # Enter/"Close N" pressed once; a second press applies
 var _report := {}
@@ -87,7 +89,6 @@ func _ready() -> void:
 	add_child(_root)
 	_build_tab()
 	_build_dock()
-	_dock.visible = false
 	_refresh_resources()
 	get_viewport().size_changed.connect(_apply_width)
 
@@ -361,12 +362,20 @@ func _build_dock() -> void:
 	_edge.offset_bottom = -MARGIN - 16
 	_edge.gui_input.connect(_edge_input)
 	_root.add_child(_edge)
+	_dock.visible = false   # built hidden, so the board isn't told it's open
 	_apply_width()
 
 
 func _dock_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.pressed:
+	if _is_click(event):
 		_active = true
+
+
+# A real button press, not a wheel notch (wheels arrive as button presses too).
+# Only clicks move the keyboard between the board and the dock.
+func _is_click(event: InputEvent) -> bool:
+	return event is InputEventMouseButton and event.pressed \
+		and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE]
 
 
 func _edge_input(event: InputEvent) -> void:
@@ -500,6 +509,7 @@ func _worker(args: Array, quiet := false) -> int:
 func _refresh_review() -> void:
 	if _applying or _refreshing():
 		return
+	_refresh_from_id = str(_report.get("review_id", ""))
 	_refresh_pid = _worker([], true)
 	if _refresh_pid <= 0:
 		_feedback.text = "Could not start the review worker."
@@ -543,10 +553,11 @@ func _process(delta: float) -> void:
 			_update_age()
 	if _refresh_pid > 0 and not _worker_running(_refresh_pid):
 		_refresh_pid = -1
-		var before := str(_report.get("review_id", ""))
-		_next_report_check_ms = 0
-		_check_new_report(Time.get_ticks_msec())
-		if str(_report.get("review_id", "")) == before:
+		if is_open():
+			_next_report_check_ms = 0
+			_check_new_report(Time.get_ticks_msec())
+		# The 1 s poll may already have loaded it, so compare with the id at the start.
+		if str(_read(directory + "/review-current.json").get("review_id", "")) == _refresh_from_id:
 			_feedback.text = "The review worker finished without a new review; see " + directory + "/review-worker.log"
 		_refresh_checks()
 	if _applying and not _worker_running(_apply_pid):
@@ -563,16 +574,15 @@ func _process(delta: float) -> void:
 			messages.append("%s: %s" % [item.get("session", ""),
 				"closed · archived at " + str(item.get("archive", "")) if item.get("closed", false) else "closure not confirmed · " + str(item.get("error", "unknown error"))])
 		var failed := messages.size() - closed
-		if messages.is_empty():
-			_feedback.text = str(result.get("error", "Close worker failed. No success was confirmed."))
-		else:
-			var summary := "Closed %d of %d." % [closed, messages.size()]
+		var summary := str(result.get("error", "Close worker failed. No success was confirmed."))
+		if not messages.is_empty():
+			summary = "Closed %d of %d." % [closed, messages.size()]
 			if changed > 0:
-				summary += " %d not closed: their facts changed since this review (activity, screen or Git). Refreshing — check them and select again." % changed
-			elif failed > 0:
-				summary += " %d not closed — hover for why." % failed
-			_feedback.text = summary
-			_apply_summary = summary
+				summary += " %d not closed: their facts changed since this review (activity, screen or Git); check them and select again." % changed
+			if failed > changed:
+				summary += " %d not closed for other reasons — hover for why." % (failed - changed)
+		_feedback.text = summary
+		_apply_summary = summary   # stays up through the refresh that follows
 		_feedback.tooltip_text = "\n".join(messages)
 		_accepted.clear()
 		_refresh_checks()
@@ -592,7 +602,9 @@ func _check_new_report(now_ms: int) -> void:
 		return
 	var had := str(_report.get("review_id", ""))
 	if str(_read(path).get("review_id", "")) != had:
+		var reasons := _feedback.tooltip_text if _apply_summary != "" else ""
 		_load_review()
+		_feedback.tooltip_text = reasons
 		if had != "":
 			_feedback.text = (_apply_summary + " " if _apply_summary != "" else "") + "Fresh review loaded. Selections were cleared; select again."
 			_apply_summary = ""
@@ -603,6 +615,9 @@ func _check_new_report(now_ms: int) -> void:
 
 # Tooltips are drawn outside the scaled UI root, so scale their theme entries.
 func set_ui_scale(scale: float) -> void:
+	if is_equal_approx(scale, _ui_scale):
+		return   # theme writes relayout every card
+	_ui_scale = scale
 	var pad := roundi(8 * scale)
 	var box := _box(Color(0.07, 0.075, 0.085, 0.98), roundi(8 * scale), pad, roundi(5 * scale))
 	_theme.set_stylebox("panel", "TooltipPanel", box)
@@ -627,8 +642,8 @@ func owns_event(event: InputEvent) -> bool:
 	if event is InputEventKey:
 		return _active
 	if event is InputEventMouse or event is InputEventGesture:
-		if _board_press:
-			if event is InputEventMouseButton and not event.pressed:
+		if _board_button != MOUSE_BUTTON_NONE:
+			if event is InputEventMouseButton and not event.pressed and event.button_index == _board_button:
 				_end_board_press.call_deferred()   # after both of Cove's passes see the release
 			return false
 		return _dock_rect().has_point(event.position)
@@ -636,7 +651,7 @@ func owns_event(event: InputEvent) -> bool:
 
 
 func _end_board_press() -> void:
-	_board_press = false
+	_board_button = MOUSE_BUTTON_NONE
 
 
 func _dock_rect() -> Rect2:
@@ -653,6 +668,8 @@ func toggle() -> void:
 # take_keys: false when an agent opens the dock, so it can't take the keyboard
 # out from under whatever the user is typing.
 func show_review(take_keys := true) -> void:
+	if not take_keys and _refreshing():
+		return   # our own refresh's review_open: never reopen a dock the user hid
 	if take_keys:
 		_active = true
 	if is_open():
@@ -675,6 +692,7 @@ func hide_review() -> void:
 	_active = false
 	_confirming = false
 	_dragging_edge = false
+	_board_button = MOUSE_BUTTON_NONE
 	_report_dock()
 
 
@@ -811,7 +829,7 @@ func _check_toggled(on: bool, index: int) -> void:
 
 
 func _card_input(index: int, event: InputEvent) -> void:
-	if not (event is InputEventMouseButton and event.pressed):
+	if not _is_click(event):
 		return
 	_active = true
 	if event.button_index == MOUSE_BUTTON_LEFT:
@@ -934,9 +952,10 @@ func _input(event: InputEvent) -> void:
 	if not is_open():
 		return
 	# A click on the board hands the keyboard back to it; the dock stays open.
-	if event is InputEventMouseButton and event.pressed:
+	if _is_click(event):
 		_active = _dock_rect().has_point(event.position)
-		_board_press = _board_press or not _active
+		if not _active and _board_button == MOUSE_BUTTON_NONE:
+			_board_button = event.button_index
 		return
 	if _active and _key_input(event):
 		get_viewport().set_input_as_handled()

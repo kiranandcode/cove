@@ -8784,9 +8784,7 @@ func _bd_apply_ui_scale() -> void:
 		root.scale = Vector2(s, s)
 		root.position = Vector2.ZERO
 		root.size = get_viewport().get_visible_rect().size / s
-	# The board chrome (toolbar, toasts) centres in what the review dock leaves free.
-	if _review_bar_fits():
-		_bd_ui_root.size.x = maxf(0.0, _bd_ui_root.size.x - _review_dock_w)
+	_review_fit_board()
 	if _termling_review != null:
 		_termling_review.set_ui_scale(s)
 	if _bd_menu:
@@ -12045,6 +12043,15 @@ func _review_bar_fits() -> bool:
 	return free >= _bd_bar.get_combined_minimum_size().x + 48.0
 
 
+# The board chrome (toolbar, toasts) centres in what the review dock leaves free.
+# Cheap enough to run on every motion of a dock-edge drag.
+func _review_fit_board() -> void:
+	if _bd_ui_root == null or _bd_ui_scale <= 0.0:
+		return
+	var full := get_viewport().get_visible_rect().size.x / _bd_ui_scale
+	_bd_ui_root.size.x = full - _review_dock_w if _review_bar_fits() else full
+
+
 # How far up the review dock must stop to clear the tool bar (UI units), or 0.
 func review_bottom_inset() -> float:
 	if _review_dock_w <= 0.0 or _bd_bar == null or not _bd_bar.is_visible_in_tree() or _review_bar_fits():
@@ -12057,7 +12064,7 @@ func review_bottom_inset() -> float:
 
 func review_dock(width: float) -> void:
 	_review_dock_w = width
-	_bd_apply_ui_scale()
+	_review_fit_board()
 	if _panel_vbox != null:
 		var panel := _panel_vbox.get_parent() as Control
 		panel.offset_left = -320 - width
