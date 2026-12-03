@@ -17,7 +17,8 @@ var _widgets: Array = []
 var _accepted := {}
 var _scopes := {}
 var _selected := 0
-var _elapsed := 15.0
+var _next_probe_ms := 0
+var _probe_started_ms := 0
 var _thumb_elapsed := 0.0
 var _probe_pid := -1
 var _apply_pid := -1
@@ -63,6 +64,7 @@ func _ready() -> void:
 	_rows = VBoxContainer.new()
 	_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_scroll.add_child(_rows)
+	_refresh_resources()
 
 
 func _read(path: String) -> Dictionary:
@@ -83,12 +85,15 @@ func _write(path: String, data: Dictionary) -> bool:
 func _counts(data: Dictionary) -> String:
 	var p: Dictionary = data.get("ptys", {})
 	var slots: Dictionary = data.get("slots", {})
-	return "PTYs %s / %s%s · board slots %s / %s" % [str(p.get("used", "?")), str(p.get("limit", "?")),
-		" — above 85%" if p.get("warning", false) else "", str(slots.get("used", "?")), str(slots.get("limit", "?"))]
+	return "PTYs %s / %s%s · board slots %s / %s" % [_number(p.get("used")), _number(p.get("limit")),
+		" — above 85%" if p.get("warning", false) else "", _number(slots.get("used")), _number(slots.get("limit"))]
+
+
+func _number(value) -> String:
+	return "?" if value == null else str(int(value))
 
 
 func _process(delta: float) -> void:
-	_elapsed += delta
 	_thumb_elapsed += delta
 	if _dialog.visible and _thumb_elapsed >= 0.25:
 		_thumb_elapsed = 0.0
@@ -104,21 +109,54 @@ func _process(delta: float) -> void:
 		_feedback.text = "\n".join(messages) if not messages.is_empty() else str(result.get("error", "Close worker failed. No success was confirmed."))
 		_accepted.clear()
 		_refresh_checks()
-	if _elapsed < 15.0:
-		return
-	_elapsed = 0.0
+	_tick_resources(Time.get_ticks_msec())
+
+
+func _refresh_resources() -> void:
 	var resources := _read(directory + "/resources.json")
+	# Capacity is written by kitty and is available even before Python starts.
+	var capacity := _read(directory + "/capacity.json")
+	var pid_path := directory + "/kitty.pid"
+	if FileAccess.file_exists(pid_path) and int(capacity.get("pid", -1)) == int(FileAccess.get_file_as_string(pid_path)):
+		resources["slots"] = capacity
 	var p: Dictionary = resources.get("ptys", {})
 	_button.text = ("⚠ " if p.get("warning", false) else "") + "Review termlings · " + _counts(resources)
 	_button.modulate = Color(1.0, 0.65, 0.3) if p.get("warning", false) else Color.WHITE
-	if _dialog.visible and not resources.is_empty():
+	_button.tooltip_text = str(p.get("error", ""))
+	if _dialog.visible:
 		_header.text = _counts(resources)
-	if poll_resources and (_probe_pid < 0 or not OS.is_process_running(_probe_pid)):
-		_probe_pid = _worker(["--resources"])
+
+
+func _worker_running(pid: int) -> bool:
+	return OS.is_process_running(pid)
+
+
+func _tick_resources(now_ms: int) -> void:
+	if _probe_pid > 0:
+		if _worker_running(_probe_pid):
+			if now_ms - _probe_started_ms > 10000:
+				_button.tooltip_text = "Resource probe delayed; see " + directory + "/review-worker.log"
+			return
+		_probe_pid = -1
+		_refresh_resources()  # Use the result now, not at the next 15-second tick.
+	if not poll_resources or now_ms < _next_probe_ms:
+		return
+	_next_probe_ms = now_ms + 15000
+	_refresh_resources()
+	_probe_started_ms = now_ms
+	_probe_pid = _worker(["--resources"])
+	if _probe_pid <= 0:
+		_button.tooltip_text = "Could not start resource probe; retrying in 15 seconds."
 
 
 func _worker(args: Array) -> int:
-	return OS.create_process("/usr/bin/env", ["python3", ProjectSettings.globalize_path("res://mcp/cove_review.py")] + args)
+	# Godot can inherit a GUI PATH with no usable python3. Use the system
+	# interpreter explicitly and retain startup errors instead of losing them.
+	return OS.create_process("/usr/bin/env", ["KITTY_COVE_DIR=" + directory,
+		"COVE_REVIEW_LOG=" + directory + "/review-worker.log", "/bin/sh", "-c",
+		'exec "$@" >>"$COVE_REVIEW_LOG" 2>&1', "cove-review", "/usr/bin/python3",
+		ProjectSettings.globalize_path("res://mcp/cove_review.py")] + args)
+
 
 
 func is_open() -> bool:

@@ -470,11 +470,15 @@ def _settle_claude(t, trust_ok, auto, timeout=25.0):
     return out
 
 
-def _mark_sent(sess):
-    """Waits look for hook events after this point."""
+def _mark_sent(sess, report_count=None):
+    """Waits look past consumed hook events and this child's report snapshot."""
     lin = read_lineage()
     if sess in lin:
         lin[sess]["seen"] = len(_events(sess))
+        if report_count is None:
+            parent = lin[sess].get("parent")
+            report_count = sum(r.get("from") == sess for r in _mail(parent)) if parent else 0
+        lin[sess]["reports_seen"] = report_count
         write_lineage(lin)
 
 
@@ -826,7 +830,7 @@ TOOLS = [
          "mode": {"type": "string", "enum": ["any", "all"]}, "timeout": {"type": "number"},
          "lines": {"type": "number", "description": "screen lines to include (default 40)"}}}},
     {"name": "report",
-     "description": "Tell the agent that spawned you how it went (only if you were spawned by another agent; see whoami 'parent'). Lands in its wait()/children(). Put the verdict first, e.g. 'APPROVED: ...' or 'CHANGES_REQUESTED: ...'.",
+     "description": "Tell the agent that spawned you how it went (only if you were spawned by another agent; see whoami 'parent'). Returns queued; wait()/children() retain the report, and Godot delivers it to an idle local Claude parent with a transcript receipt. Put the verdict first, e.g. 'APPROVED: ...' or 'CHANGES_REQUESTED: ...'.",
      "inputSchema": {"type": "object", "properties": {
          "text": {"type": "string"}, "state": {"type": "string", "enum": ["done", "failed", "progress"]}},
          "required": ["text"]}},
@@ -895,7 +899,7 @@ def _child_view(sess, rec, terms_by_sess):
 # host too unless it asks for host "local".
 
 RELAYED = {"whoami", "children", "spawn", "send", "read", "wait", "kill", "place", "link", "screenshot",
-           "look", "lint", "run", "review_termlings", "close_termlings"}
+           "look", "lint", "run", "review_termlings", "close_termlings", "report"}
 
 
 def _relayed():
@@ -1204,10 +1208,15 @@ def _call_tool(name, args):
             raise ValueError("no parent: you weren't spawned by another agent")
         os.makedirs(MAIL, exist_ok=True)
         t = me() or {}
+        report_id = uuid.uuid4().hex
         _append(os.path.join(MAIL, parent + ".jsonl"),
-                {"ts": int(time.time()), "from": sess, "id": t.get("id"), "name": t.get("name"),
+                {"report_id": report_id, "ts": int(time.time()), "from": sess, "id": t.get("id"), "name": t.get("name"),
                  "state": str(args.get("state", "done")), "text": str(args["text"])})
-        return {"ok": True, "to": parent}
+        # Mail storage is not delivery. Godot pumps the queue independently of
+        # child Stop hooks and records confirmation from the Claude transcript.
+        _append(CMDS, {"cmd": "report_ready", "session": sess})
+        return {"ok": True, "to": parent, "report_id": report_id, "delivery": "queued",
+                "receipt": os.path.join(DIR, "report-delivery", report_id + ".json")}
     if name == "wait":
         sess = my_session()
         lin = read_lineage()
@@ -1221,16 +1230,18 @@ def _call_tool(name, args):
         mode = args.get("mode", "any")
         timeout = min(float(args.get("timeout", 900)), 3600.0)
         lines = int(args.get("lines", 40))
-        mail0 = len(_mail(sess))
         deadline = time.time() + timeout
         while True:
             lin = read_lineage()
             live = {t.get("session"): t for t in _terms(lin)}
-            mail = _mail(sess)[mail0:]
+            mail = _mail(sess)
+            report_counts = {}
             done = {}
             for s in targets:
                 ev = _events(s)[int((lin.get(s) or {}).get("seen", 0)):]
-                reps = [m for m in mail if m.get("from") == s]
+                all_reports = [m for m in mail if m.get("from") == s]
+                report_counts[s] = len(all_reports)
+                reps = all_reports[int((lin.get(s) or {}).get("reports_seen", 0)):]
                 if s not in live and _pids_of_session(s)[0] is None:
                     # Gone for real: its abduco session has ended. (Missing from
                     # state.json alone isn't enough: right after a reload the Cove
@@ -1249,7 +1260,7 @@ def _call_tool(name, args):
                             d["screen"] = _screen(live[s], lines)
                         except ValueError as e:
                             d["screen"] = "(unreadable: %s)" % e
-                    _mark_sent(s)   # consumed: the next wait looks past these
+                    _mark_sent(s, report_count=report_counts[s])   # consume only this snapshot
                 return {"finished": done, "timed_out": not done or (mode == "all" and len(done) < len(targets)),
                         "still_running": [s for s in targets if s not in done]}
             time.sleep(1.0)

@@ -216,3 +216,16 @@ close/check/keep proposals, live thumbnails, and PTY/slot usage. The user accept
 closures with the mouse or j/k, space, Enter. Apply archives before closing and
 shows results. `close_termlings` uses the same approval checks. Nothing closes
 without consent. See [Termling review](TERMLING-REVIEW.md) for tests and deployment.
+
+## Report delivery
+
+`report` stores the message in `/tmp/cove/mail/<parent>.jsonl` and returns
+`delivery: queued`. Godot checks for new mail every five seconds, including mail
+from older running MCP servers. It sends each report to a local Claude parent
+when that parent is idle at an empty live prompt, independently of sibling work.
+It confirms arrival from a user-message record in the parent's Claude transcript.
+Receipts are `/tmp/cove/report-delivery/<report_id>.json`; `delivered` means
+transcript-confirmed, not merely saved to the mailbox. Existing historical mail
+remains available through `children` and `wait`; the pump does not replay the
+whole archive at installation. Non-Claude parents continue to use those tools.
+Reconnect remote MCP servers to pick up report relaying to the board host.

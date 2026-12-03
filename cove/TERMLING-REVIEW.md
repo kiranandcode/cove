@@ -102,8 +102,8 @@ last check and process termination; the flow does not freeze processes or Git.
 
 ## Deployment — requires user approval
 
-No deployment, kitty/Godot restart, native rebuild, or live closure was performed
-for this change. The worktree was rebased onto `refs/heads/cove`, including the
+During initial development, no deployment, kitty/Godot restart, native rebuild,
+or live closure was performed. The approved live follow-up is recorded below. The worktree was rebased onto `refs/heads/cove`, including the
 lead's already-deployed 1024-slot cap.
 
 Files to integrate from `cove-triage`:
@@ -158,3 +158,30 @@ Read-only live dry run, 2026-12-02: **260 termlings; close 0, keep 147, check 11
 lead's deployed-cap confirmation. All screen reads succeeded. It identified 119
 sleeping agents; 41 remote Git locations were unavailable. Conservative proposals
 were not refined into closures, published to the live board, or approved.
+
+## Approved live follow-up
+
+The lead deployed `6e1ed679a` and rebuilt/reloaded kitty. The subsequent resource
+poll fix uses wall-clock deadlines, reads current kitty capacity immediately,
+and refreshes PTY results as soon as the worker finishes. It uses an explicit
+system Python and logs worker failures to `/tmp/cove/review-worker.log`.
+The reported unknown counters had recovered before investigation; the former
+render-delta timer and delayed result refresh were reproduced in synthetic tests.
+The original multi-minute delay was not reproduced.
+
+The live Godot reload was verified by a Cove screenshot showing **522/999 PTYs**
+and **260/1024 slots**. Kitty remained PID **45479**; no termling was closed.
+The shell reload wrapper exited without leaving Godot running in the tool
+session; Godot was restored with a detached process using the same launch config.
+
+Report delivery previously only appended mailbox text. It emitted no wakeup,
+the idle-parent nudge required all siblings to stop, and `wait` skipped messages
+predating the call. Reports now have a separate delivery pump and durable
+receipts. Live testing also found that the parent's scrolled viewport hid its
+current prompt; delivery checks the underlying buffer without scrolling it.
+The lead confirmed receipt of `cb2ff31c69bb74f607cdc4d5f017d487`, also verified in
+its Claude transcript. Eight new Python report tests and the resource-poll UI
+regressions pass, alongside the existing 24 review tests.
+
+Only the two new review sections were merged into the installed skill versions,
+with their existing content preserved (skills commit `de40e2b`).

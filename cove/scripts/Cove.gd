@@ -24,6 +24,8 @@ const CarryGroup := preload("res://scripts/CarryGroup.gd")
 const GroundGrid := preload("res://scripts/GroundGrid.gd")
 const DIR := "/tmp/cove"
 
+var _report_worker_pid := -1
+var _next_report_poll_ms := 0
 var _termling_review: CanvasLayer
 
 var kitten_exe := ""
@@ -493,6 +495,7 @@ func _process(delta: float) -> void:
 	_poll_hold()
 	_pump_commands(delta)
 	_pump_notify()
+	_poll_reports()
 	_pump_events(delta)
 	_poll_search(delta)
 	_poll_quick(delta)
@@ -3087,6 +3090,9 @@ func _exec_command(c: Dictionary) -> String:
 	if cmd in ["move", "follow", "stop", "focus", "gather", "scatter", "release", "autozone"]:
 		return "'%s' isn't allowed: the user arranges the Cove" % cmd
 	match cmd:
+		"report_ready":
+			_next_report_poll_ms = 0
+			_poll_reports()
 		"review_open":
 			_termling_review.show_review()
 		"rename":
@@ -12007,3 +12013,14 @@ func review_highlight(session: String) -> void:
 		var rect = _bd_term_rect(_bd_term_key(id))
 		if rect != null:
 			_bd_presence_add(session, rect, "look")
+
+
+# Reports are independent of Stop hooks and sibling completion. Keep pumping
+# while a parent works or has a draft; Python delivers only at an empty prompt.
+func _poll_reports() -> void:
+	var now := Time.get_ticks_msec()
+	if now < _next_report_poll_ms or (_report_worker_pid > 0 and OS.is_process_running(_report_worker_pid)):
+		return
+	_next_report_poll_ms = now + 5000
+	_report_worker_pid = _create_process("/bin/sh", ["-c", 'exec /usr/bin/python3 "$1" >>/tmp/cove-reports.log 2>&1',
+		"cove-reports", ProjectSettings.globalize_path("res://mcp/cove_reports.py")])
