@@ -101,8 +101,11 @@ func startHello(sess, name, cwd string, cols, rows int, cmdArgs []string) (hello
 	}
 	// The Mac's kitty will show it: give the program kitty's TERM (childEnv
 	// falls back to xterm-256color without the terminfo) and the Cove
-	// integration a local termling would get.
-	env := map[string]string{"TERM": "xterm-kitty", "COLORTERM": "truecolor", "COVE": "1", "COVE_SESSION": sess}
+	// integration a local termling would get. Started sessions are unattended
+	// agents, so the failure-modes Stop hook (which records Kiran's
+	// corrections) stays off in them.
+	env := map[string]string{"TERM": "xterm-kitty", "COLORTERM": "truecolor", "COVE": "1", "COVE_SESSION": sess,
+		"FAILURE_MODES_OFF": "1"}
 	for _, k := range []string{"LANG", "LC_ALL", "LC_CTYPE"} {
 		if v := os.Getenv(k); v != "" {
 			env[k] = v
