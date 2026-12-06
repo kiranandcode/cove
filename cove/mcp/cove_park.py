@@ -139,9 +139,22 @@ def facts(t, lineage):
     sess = t.get("session", "")
     host = t.get("host") or (lineage.get(sess) or {}).get("host", "")
     agent = t.get("agent") or "shell"
-    rec = _agent_id(sess, host) if agent != "shell" else {}
-    if rec.get("agent") and rec.get("agent") != agent:
-        rec = {}
+    rec = {}
+    if host:
+        # A remote termling's agent runs behind cove-remote, so locally it looks
+        # like a shell; the remote SessionStart hook's record says what it runs.
+        rec = _agent_id(sess, host)
+        if rec.get("agent"):
+            agent = rec["agent"]
+    elif agent == "shell":
+        # A sleeping agent (cove-sleep) also looks like a shell.
+        asleep = (cove_review.load(Path.home() / ".local/state/cove/live.json", {}) or {}).get("asleep", {}).get(sess)
+        if asleep:
+            agent, rec = asleep[0], {"agent": asleep[0], "id": asleep[1]}
+    else:
+        rec = _agent_id(sess, host)
+        if rec.get("agent") and rec.get("agent") != agent:
+            rec = {}
     # state.json's busy is true for any agent; the hooks' activity file says
     # whether it's mid-turn.
     try:
@@ -153,12 +166,13 @@ def facts(t, lineage):
     events = cove_mcp._events(sess) if sess else []
     last = events[-1].get("event", events[-1].get("state", "")) if events else ""
     waiting = last in ("Notification", "needs_you", "blocked")
+    cwd = (rec.get("cwd") if host else "") or t.get("cwd") or rec.get("cwd") or ""
     return {"session": sess, "pane_id": t.get("pane_id"), "name": t.get("name") or "",
-            "title": t.get("title") or "", "host": host, "cwd": t.get("cwd") or rec.get("cwd") or "",
+            "title": t.get("title") or "", "host": host, "cwd": cwd,
             "agent": agent, "agent_id": rec.get("id", ""), "busy": busy, "waiting": waiting,
             "parent": (lineage.get(sess) or {}).get("parent", ""),
             "zone": t.get("zone") or "", "project": t.get("project") or "",
-            "git": _git(t.get("cwd") or "", host)}
+            "git": _git(cwd, host)}
 
 
 def _git_root(cwd):
