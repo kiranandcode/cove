@@ -183,7 +183,7 @@ def _git_root(cwd):
         return ""
 
 
-def candidates(anchor):
+def candidates(anchor, extra=()):
     """Every termling, with the ones that look like the same project ticked:
     same frame, same repo, or the anchor's own children."""
     lineage = cove_mcp.read_lineage()
@@ -217,6 +217,8 @@ def candidates(anchor):
             why.append("same repo")
         if cove_mcp._is_descendant(t["session"], a["session"], lineage):
             why.append("its child")
+        if t["session"] in extra and t is not a:
+            why.append("suggested")
         try:
             busy = (DIR / "activity" / t["session"]).read_text().split()[0] == "working"
         except (OSError, IndexError):
@@ -570,7 +572,7 @@ def main(argv):
     out_path = None
     try:
         if cmd == "candidates":
-            result = candidates(args[0])
+            result = candidates(args[0], set(args[1:]))
         elif cmd == "draft":
             out_path = args[0] + ".result.json"
             result = draft(args[1:])

@@ -260,7 +260,7 @@ func _finish(msg: String) -> void:
 
 # --- park: pick termlings ----------------------------------------------------------
 
-func open_park(session: String) -> void:
+func open_park(session: String, with_sessions: Array = []) -> void:
 	if session == "":
 		return
 	_anchor = session
@@ -268,7 +268,7 @@ func open_park(session: String) -> void:
 	_show("Park a project in Tend")
 	_body.add_child(_label("Finding related termlings…", 14, C_MUTED))
 	_stage = "loading"
-	_start(["candidates", session], _tmp("cands"))
+	_start(["candidates", session] + with_sessions, _tmp("cands"))
 
 
 func _show_pick(res: Dictionary) -> void:

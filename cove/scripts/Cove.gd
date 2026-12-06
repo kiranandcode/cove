@@ -3122,7 +3122,7 @@ func _exec_command(c: Dictionary) -> String:
 			if str(c.get("unpark", "")) != "":
 				_park_dialog.open_unpark(str(c.get("query", "")))
 			else:
-				_park_dialog.open_park(str(c.get("target", c.get("session", ""))))
+				_park_dialog.open_park(str(c.get("target", c.get("session", ""))), Array(c.get("with", [])))
 		"rename":
 			var g := _find(int(c.get("id", -1)))
 			if g == null:
