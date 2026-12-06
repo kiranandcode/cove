@@ -27,6 +27,9 @@ const DIR := "/tmp/cove"
 var _report_worker_pid := -1
 var _next_report_poll_ms := 0
 var _termling_review: CanvasLayer
+var _park_dialog: CanvasLayer   # park a project in Tend / bring one back
+var _term_menu: PopupMenu       # right-click on a termling
+var _term_menu_id := -1
 
 var kitten_exe := ""
 var kitty_socket := ""
@@ -329,6 +332,17 @@ func _ready() -> void:
 	var review_root: Control = _termling_review.ui_root()
 	review_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_ui_roots.append(review_root)
+	_park_dialog = preload("res://scripts/ParkDialog.gd").new()
+	_park_dialog.board = self
+	add_child(_park_dialog)
+	var park_root: Control = _park_dialog.ui_root()
+	park_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_ui_roots.append(park_root)
+	_term_menu = PopupMenu.new()
+	_term_menu.add_item("Rename…", 0)
+	_term_menu.add_item("Park in Tend…", 1)
+	_term_menu.id_pressed.connect(_term_menu_pick)
+	add_child(_term_menu)
 	_bd_apply_ui_scale()
 
 
@@ -1139,6 +1153,8 @@ func _input(event: InputEvent) -> void:
 	# live beside it: only the pointer over the dock, or keys while it has them, skip us.
 	if _termling_review != null and _termling_review.owns_event(event):
 		return
+	if _park_dialog != null and _park_dialog.owns_event(event):
+		return
 	if _target_id != -1 and _target_input(event):
 		get_viewport().set_input_as_handled()
 		return
@@ -1363,6 +1379,8 @@ func _drag_bytes(t, cell: Vector2i, phase: int) -> PackedByteArray:
 func _unhandled_input(event: InputEvent) -> void:
 	if _termling_review != null and _termling_review.owns_event(event):
 		return
+	if _park_dialog != null and _park_dialog.owns_event(event):
+		return
 	if event is InputEventMouseButton:
 		# A click out in the world (not on a marker) takes over from the radial jump.
 		if _radial_open and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
@@ -1395,14 +1413,16 @@ func _unhandled_input(event: InputEvent) -> void:
 			else:
 				_scroll_terminal(g, up, 3)
 			return
-		# Right button: rename the terminal under the cursor; anywhere else, the
-		# board's context menu.
+		# Right button: the termling's menu (rename, park) for the terminal under
+		# the cursor; anywhere else, the board's context menu.
 		if event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
 			var g := _group_at(wpos)
 			if g != null and g.terminal.godot and g.term_id == _focused_id:
 				_page_click(g, wpos, 2)   # the focused Godot panel: the editor's context menu
 			elif g != null:
-				_open_rename(g)
+				_term_menu_id = g.term_id
+				_term_menu.reset_size()
+				_term_menu.popup(Rect2i(Vector2i(event.position), Vector2i.ZERO))
 			else:
 				_bd_context_menu(wpos, event.position)
 			return
@@ -3097,6 +3117,12 @@ func _exec_command(c: Dictionary) -> String:
 			_poll_reports()
 		"review_open":
 			_termling_review.show_review(false)   # an agent opening it doesn't take the keyboard
+		"park_open":
+			# An agent may open the dialog; only the user's confirm parks anything.
+			if str(c.get("unpark", "")) != "":
+				_park_dialog.open_unpark(str(c.get("query", "")))
+			else:
+				_park_dialog.open_park(str(c.get("target", c.get("session", ""))))
 		"rename":
 			var g := _find(int(c.get("id", -1)))
 			if g == null:
@@ -3872,6 +3898,23 @@ func _build_rename_dialog() -> void:
 	hb.add_child(ok)
 
 
+func _term_menu_pick(item: int) -> void:
+	if not _groups.has(_term_menu_id):
+		return
+	if item == 0:
+		_open_rename(_groups[_term_menu_id])
+	elif item == 1:
+		_open_park(_term_menu_id)
+
+
+func _open_park(id: int) -> void:
+	var sess := str(_sessions.get(id, ""))
+	if sess == "":
+		push_warning("park: termling %d has no session yet" % id)
+		return
+	_park_dialog.open_park(sess)
+
+
 func _open_rename(g: Node2D) -> void:
 	if _rename_panel == null:
 		return
@@ -4022,6 +4065,13 @@ func _on_search_text(text: String) -> void:
 	var q := text.strip_edges().to_lower()
 	var words := q.split(" ", false)
 	var scored := []
+	var lowered := text.strip_edges().to_lower()
+	if lowered == "unpark" or lowered.begins_with("unpark "):
+		_search_hint.text = "↩ list parked projects in Tend"
+		_render_search([{"id": -1, "unpark": true, "why": lowered.trim_prefix("unpark").strip_edges(), "score": INF}])
+		return
+	if (lowered == "park" or lowered.begins_with("park ")) and _focused_id != -1:
+		scored.append({"id": _focused_id, "park": true, "why": "", "score": INF})
 	var quick := _is_quick_query(text)
 	if quick:
 		# "new …" offers a fresh termling first, but a termling whose name holds
@@ -4079,10 +4129,14 @@ func _render_search(rows: Array) -> void:
 		b.add_theme_font_size_override("font_size", 13)
 		var why := str(r.get("why", ""))
 		var label := "+ new termling" if r.get("quick", false) else _term_label(int(r.id))
+		if r.get("unpark", false):
+			label = "⤴ unpark a project"
+		elif r.get("park", false):
+			label = "⤵ park “%s” in Tend" % _term_label(int(r.id))
 		b.text = ("▸ " if i == _search_sel else "   ") + label \
 			+ ("   —   " + why if why != "" else "")
-		if r.get("quick", false):
-			b.pressed.connect(func(): _quick_spawn(_search_edit.text))
+		if r.get("quick", false) or r.get("unpark", false) or r.get("park", false):
+			b.pressed.connect(_commit_search)
 		else:
 			var rid := int(r.id)
 			b.pressed.connect(func(): _search_choose(rid))
@@ -4121,6 +4175,16 @@ func _move_search_sel(d: int) -> void:
 
 
 func _commit_search() -> void:
+	if not _search_rows.is_empty() and _search_rows[_search_sel].get("unpark", false):
+		var q := str(_search_rows[_search_sel].why)
+		_close_search(false)
+		_park_dialog.open_unpark(q)
+		return
+	if not _search_rows.is_empty() and _search_rows[_search_sel].get("park", false):
+		var pid := int(_search_rows[_search_sel].id)
+		_close_search(false)
+		_open_park(pid)
+		return
 	if not _search_rows.is_empty() and _search_rows[_search_sel].get("quick", false):
 		_quick_spawn(_search_edit.text)
 		return
