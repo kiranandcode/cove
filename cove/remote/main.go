@@ -5,10 +5,13 @@
 //	cove-remote ls HOST                    list the sessions on HOST
 //	cove-remote kill HOST SESSION          end a session on HOST
 //	cove-remote upgrade HOST [--shim S]    re-exec HOST's daemons in place (new binary)
+//	cove-remote send HOST SESSION TEXT     type TEXT + Enter into a session on HOST
+//	cove-remote link-ctl HOST status|reconnect|pause|resume   the host's link (link.go)
 //	cove-remote view [SESSION]             on the host: show a session here too
 //	cove-remote local-send SESSION TEXT    on the host: type TEXT + Enter into a session
 //	cove-remote windows                    on a niri host: a kitty window per session
-//	cove-remote bridge | serve             the remote halves (ssh runs these)
+//	cove-remote link HOST                  the one ssh connection to HOST (started for you)
+//	cove-remote mux | bridge | serve       the remote halves (ssh runs the first two)
 //
 // See cove/skills/cove-remote/SKILL.md.
 package main
@@ -17,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -50,28 +52,19 @@ func main() {
 		err = runWindows(os.Args[2:])
 	case "local-upgrade":
 		err = localUpgrade(os.Args[2:])
-	case "ls", "kill", "upgrade":
+	case "ls", "kill", "upgrade", "send":
 		if len(os.Args) < 3 {
 			usage()
 		}
-		self := remoteBinFor(os.Args[2])
-		rest := ""
-		for _, a := range os.Args[3:] {
-			rest += " " + shellQuote(a)
-		}
-		run := func() error {
-			cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "AddressFamily=inet", os.Args[2],
-				shellQuote(self)+" local-"+os.Args[1]+rest)
-			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-			return cmd.Run()
-		}
-		err = run()
-		if sshFailed(err) && wakeCommand(os.Args[2]) != "" {
-			fmt.Fprintf(os.Stderr, "cove-remote: waking %s\n", os.Args[2])
-			if err = runWake(os.Args[2], os.Stderr); err == nil {
-				err = run()
-			}
-		}
+		err = runRemoteCmd(os.Args[1], os.Args[2], os.Args[3:])
+	case "link":
+		err = runLink(os.Args[2:])
+	case "link-ctl":
+		err = runLinkCtl(os.Args[2:])
+	case "mux":
+		err = runMux()
+	case "hold":
+		err = runHold(os.Args[2:])
 	case "local-ls":
 		err = localLs()
 	case "local-send":
@@ -92,11 +85,13 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  cove-remote attach [flags] HOST [-- command...]
+  cove-remote attach [--view] [flags] HOST [-- command...]
   cove-remote start --session NAME [--name TITLE] [--cwd DIR] [-- command...]   (on the host)
   cove-remote ls HOST
   cove-remote kill HOST SESSION
   cove-remote upgrade HOST [--shim SESSION]...
+  cove-remote send HOST [--pause D] [--no-enter] SESSION TEXT
+  cove-remote link-ctl HOST status|reconnect|pause|resume
   cove-remote view [--replay BYTES] [SESSION]      (on the host)
   cove-remote local-send [--pause D] SESSION TEXT  (on the host: TEXT, then Enter)
   cove-remote windows [--from LABEL]               (on a niri host)`)

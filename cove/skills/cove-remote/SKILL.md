@@ -40,11 +40,28 @@ Terminal plus mosh, built for the Cove:
   `cove/mcp/cove_mcp.py` on the host (scp it; a running agent needs `/mcp`
   reconnect). The local Cove reads `/tmp/cove/remote/<session>.json`
   for the real agent/cwd and shows `name @ host` on the nameplate.
-- **Transport.** `ssh -tt host cove-remote bridge` (the `-tt` makes sshd set
-  TCP_NODELAY, so keystrokes aren't Nagle-delayed). It uses the usual key auth
-  and needs no new ports. The remote binary is the same path: via Syncthing
-  on the pro, installed by `cove/remote/install-linux.sh HOST` on Linux.
-- **Linux remotes.** The server side (`bridge`, `serve`, `ls`, `kill`) also
+- **Transport: one link per host.** Every termling, `ls`, `kill`, `upgrade`
+  and `send` for a host shares one ssh connection, held by that host's
+  **link**: `cove-remote link HOST`, started on demand in its own session
+  (so no terminal's job control or hangup reaches it) and gone after 10 min
+  without clients. It runs `ssh -tt host cove-remote mux` (the `-tt` makes
+  sshd set TCP_NODELAY) and carries each session as a flow-controlled channel
+  over it (`cove/remote/mux.go`; a stalled window stalls only its own
+  channel). Only the link reconnects: exponential backoff with full jitter,
+  pings every 3 s (15 s of silence is dead), and an immediate probe when the
+  OS reports a network change (macOS routing socket, Linux netlink) or the
+  Mac wakes. Sessions wait on it, shown as `⟳ HOST`; none of them dial. At
+  most two ssh handshakes to a host are ever in flight. A network change
+  costs one handshake per host, not one per window (the 37-window storm
+  against the pro's MaxStartups can't happen; numbers in
+  `cove/remote/storm/README.md`). Key auth as usual, no new ports. The
+  remote binary is the same path: via Syncthing on the pro, installed by
+  `cove/remote/install-linux.sh HOST` on Linux.
+- **Hosts on an older cove-remote** (no `mux`) still work: the link says so
+  and each attach dials `bridge` over its own ssh as before (still at most
+  two handshakes in flight). `cove-remote upgrade HOST` has the link look
+  again, so sessions move onto it as they reconnect.
+- **Linux remotes.** The server side (`mux`, `bridge`, `serve`, `ls`, `kill`) also
   runs on Linux: a static `GOOS=linux` build that reads `/proc` instead of
   sysctl/proc_pidinfo. The Mac is always the client. `install-linux.sh`
   builds `cove/bin/cove-remote-linux-<arch>` for the host's arch, installs it
@@ -98,9 +115,25 @@ cove/bin/cove-remote ls kirans-macbook-pro          # session, state, agent, cwd
 cove/bin/cove-remote kill kirans-macbook-pro SESSION
 ```
 
-Local attaches to the same host and session share one bridge owner. Duplicates
-wait for it to exit. Each host admits eight bridges by default, across all its
-configured routes. Set the limit for new attaches in `~/.config/cove-remote/hosts`:
+```
+cove/bin/cove-remote send kirans-macbook-pro SESSION 'text'   # types it, then Enter
+cove/bin/cove-remote attach --view --session SESSION kirans-macbook-pro   # watch without owning it
+cove/bin/cove-remote link-ctl kirans-macbook-pro status       # state, channels, handshakes, rtt
+cove/bin/cove-remote link-ctl kirans-macbook-pro pause        # hold the host off; `resume` to let go
+cove/bin/cove-remote link-ctl kirans-macbook-pro reconnect
+```
+
+To hold a host off (it's struggling, you're moving networks), `link-ctl HOST
+pause`: its sessions wait, shown as `⏸ HOST link paused`, until `resume`.
+Don't stop attach processes for that. They can't break anyway: an attach
+typed at a shell runs in a process group of its own that owns the terminal,
+and the shell's job is a `cove-remote hold` that ignores job control, so
+stopping and continuing an attach just freezes and resumes its window.
+
+Local attaches to the same host and session share one owner. Duplicates
+wait for it to exit. For hosts on an older cove-remote (direct ssh per
+attach) each host admits eight bridges by default, across all its configured
+routes. Set the limit for new attaches in `~/.config/cove-remote/hosts`:
 
 ```
 aws-dev  max-bridges  12
@@ -134,7 +167,8 @@ aws-dev  wake     ~/Documents/code/aws-devbox/bin/aws-dev-wake
 ```
 
 It runs only when someone asks, never from the reconnect loop (or open
-termlings would keep a hibernating box awake forever):
+termlings would keep a hibernating box awake forever). The host's link runs
+it, once, for whoever asked:
 
 - `attach` (a fresh one, not a USR2 upgrade), `ls` and `kill` run it when
   ssh can't reach the host at all (ssh's exit 255), then retry.
@@ -189,12 +223,15 @@ spawn(name: "review #123 @ aws", host: "aws-dev",
 `kill -USR2 <client_pid>` (pids in `/tmp/cove/remote/*.json`) re-execs the
 rebuilt binary in place, resuming at the exact output byte. Clients older than
 this feature die on USR2 instead: `kill -HUP` them and rerun `attach` in the
-termling.
+termling. A link takes the new binary when it next starts: `pkill -USR2 -f
+'cove-remote link '` ends the running ones, and their sessions come back over
+a fresh link (one handshake per host) at the byte they reached.
 
 ## Debugging
 
 - Client log: `$TMPDIR/cove-remote/<session>.log` (connects, drops, whether
-  kitty has the prediction overlay). Daemon log:
+  kitty has the prediction overlay). Link log: `~/.cache/cove-link/<id>.log`
+  (handshakes, drops, network changes, backoff). Daemon log:
   `~/.cache/cove-remote/<session>/log` on the remote.
 - `ssh kirans-macbook-pro` must work non-interactively (`BatchMode=yes`).
   Off-LAN it goes over Tailscale. See the connect-to-pro memory.

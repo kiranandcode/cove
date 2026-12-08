@@ -57,7 +57,12 @@ func runBridge() error {
 		}
 	}
 	os.Stdout.WriteString(readyMarker)
-	in := bufio.NewReaderSize(os.Stdin, 64<<10)
+	return serveBridge(bufio.NewReaderSize(os.Stdin, 64<<10), os.Stdout)
+}
+
+// serveBridge carries one client's frames to its session daemon, starting it
+// if need be: for a `bridge` over its own ssh, or a link's mux channel.
+func serveBridge(in *bufio.Reader, out io.Writer) error {
 	f, err := readFrame(in)
 	if err != nil {
 		return err
@@ -81,9 +86,10 @@ func runBridge() error {
 		return err
 	}
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(os.Stdout, conn); done <- struct{}{} }()
+	go func() { io.Copy(out, conn); done <- struct{}{} }()
 	go func() { io.Copy(conn, in); done <- struct{}{} }()
 	<-done
+	conn.Close()
 	return nil
 }
 

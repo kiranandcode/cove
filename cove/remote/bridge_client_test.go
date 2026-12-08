@@ -28,9 +28,26 @@ func TestBridgeBackoff(t *testing.T) {
 
 // Run real attach processes against a private HOME and an ssh stand-in. Keep
 // stdin open as it would be in a termling. No network or live Cove is used.
+// The stand-in plays a host whose cove-remote predates the link (`mux` is a
+// usage error), so these exercise attach's direct-ssh fallback.
 func attachHome(t *testing.T, ssh string) string {
+	return testHome(t, `case "$*" in *" mux") printf 'usage:\n  cove-remote attach\n'; exit 2;; esac
+`+ssh)
+}
+
+// testHome is a private HOME with ssh as its ssh; its links die with the test.
+func testHome(t *testing.T, ssh string) string {
 	t.Helper()
 	home := t.TempDir()
+	t.Cleanup(func() {
+		pids, _ := filepath.Glob(filepath.Join(home, ".cache", "cove-link", "*.pid"))
+		for _, p := range pids {
+			b, _ := os.ReadFile(p)
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
 	config := filepath.Join(home, ".config", "cove-remote")
 	if err := os.MkdirAll(config, 0o700); err != nil {
 		t.Fatal(err)
