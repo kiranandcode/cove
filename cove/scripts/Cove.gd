@@ -3101,7 +3101,8 @@ func _exec_command(c: Dictionary) -> String:
 	var cmd := str(c.get("cmd", ""))
 	# "Send to Cove" in Vibefox is the user's own right-click, so its focus is
 	# theirs: camera to that termling and follow it (what cove-focus.sh does).
-	if cmd == "focus" and str(c.get("source", "")) in ["vibefox", "vibemacs", "godot"]:
+	# Picking a termling in the SearchLib launcher is the user's own choice too.
+	if cmd == "focus" and str(c.get("source", "")) in ["vibefox", "vibemacs", "godot", "searchlib"]:
 		var g := _find(int(c.get("id", -1)))
 		if g == null:
 			return "no such terminal"
