@@ -401,7 +401,7 @@ def cmd_switch(args):
     if "--host" in args:
         return cmd_switch_remote(args)
     cove_sess, profile = args[0], args[1]
-    pid = int(args[2]) if len(args) > 2 and args[2].lstrip("-").isdigit() else -1
+    pid = claude_pid(int(args[2]) if len(args) > 2 and args[2].lstrip("-").isdigit() else -1)
     pane = int(args[3]) if len(args) > 3 and args[3].isdigit() else -1
     rec = session_record(cove_sess)
     info = claude_session_info(pid) if pid > 0 else {}
@@ -947,6 +947,31 @@ def cmd_switch_remote(args):
     return 0
 
 
+def claude_pid(pid):
+    """The termling's Claude process. Cove's scan can hand over the shell that
+    started it (`zsh -lc claude "..."` names claude on its command line), so
+    look down the tree for the real one; the pid as given if none is found."""
+    if pid <= 0:
+        return pid
+    todo, seen = [pid], set()
+    while todo and len(seen) < 64:
+        p = todo.pop(0)
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            comm = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(p)],
+                                  capture_output=True, text=True, timeout=5).stdout.strip()
+            if os.path.basename(comm) == "claude":
+                return p
+            kids = subprocess.run(["/usr/bin/pgrep", "-P", str(p)],
+                                  capture_output=True, text=True, timeout=5).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            break
+        todo += [int(k) for k in kids if k.isdigit()]
+    return pid
+
+
 def claude_session_info(pid):
     """sessions/PID.json from whichever account's config dir the agent runs in
     (with "profile": that account)."""
@@ -966,7 +991,7 @@ def main(argv):
         return cmd_resume(args)
     if cmd == "list":
         sess = args[args.index("--session") + 1] if "--session" in args else ""
-        pid = int(args[args.index("--pid") + 1]) if "--pid" in args else -1
+        pid = claude_pid(int(args[args.index("--pid") + 1]) if "--pid" in args else -1)
         data = listing(sess, pid)
         if "--json" in args:
             print(json.dumps(data))
