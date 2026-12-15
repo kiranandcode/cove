@@ -101,8 +101,10 @@ def agent_env():
 
 def fallback_account():
     """agent-profile's auto mode can mark every account out when one still works
-    (on 2026-12-15 it marked basis out at 23% of its week). Pick the logged-in
+    (on 2026-12-15 it marked one account out at 23% of its week). Pick the logged-in
     account with the least weekly use under 100% and name it explicitly."""
+    if not os.path.exists(AGENT):
+        return None
     try:
         rows = json.loads(subprocess.run([AGENT, "usage", "--json"], capture_output=True,
                                          text=True, timeout=20, env=agent_env()).stdout)
@@ -132,7 +134,9 @@ def claude(prompt, model=None, resume=None, system=None, tools=None, timeout=180
 def _claude(prompt, model, resume, system, tools, timeout, jid, account, cwd=None, extra=()):
     # Skip her global hooks and MCP servers: they add whole extra turns (30 s+) to
     # every call. Project settings in CWD still apply.
-    args = [AGENT, "run"] + ([account] if account else ["--"]) + [
+    # agent-profile picks an account with usage left; without it, plain claude.
+    head = [AGENT, "run"] + ([account] if account else ["--"]) if os.path.exists(AGENT) else ["claude"]
+    args = head + [
             "-p", prompt, "--output-format", "json",
             "--setting-sources", "project", "--strict-mcp-config"] + list(extra)
     if model:

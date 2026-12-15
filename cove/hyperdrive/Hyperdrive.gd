@@ -164,7 +164,10 @@ func _sysfont(names: Array, weight: int) -> Font:
 
 
 func _load_shoggoth() -> void:
-	var dir := ProjectSettings.globalize_path("res://").path_join("../assets/characters/shoggoth/")
+	# the standalone repo bundles the sheets; inside the Cove they live in its assets
+	var dir := ProjectSettings.globalize_path("res://").path_join("assets/shoggoth/")
+	if not FileAccess.file_exists(dir + "sheets.json"):
+		dir = ProjectSettings.globalize_path("res://").path_join("../assets/characters/shoggoth/")
 	var meta = JSON.parse_string(FileAccess.get_file_as_string(dir + "sheets.json"))
 	if typeof(meta) != TYPE_DICTIONARY:
 		return
@@ -202,6 +205,9 @@ func _poll() -> void:
 	for p in pending:
 		if p.status == "ready" and not ready_at.has(p.pid):
 			ready_at[p.pid] = _now()
+	if FileAccess.file_exists(DIR + "/shot-now"):  # a screenshot as it is, no demo burst
+		DirAccess.remove_absolute(DIR + "/shot-now")
+		_shot()
 	if FileAccess.file_exists(DIR + "/demo"):
 		DirAccess.remove_absolute(DIR + "/demo")
 		demo_left = 160
@@ -465,7 +471,7 @@ func _unhandled_input(e: InputEvent) -> void:
 					music_on = not music_on
 					if music:
 						music.set_enabled(music_on)
-					_pop("♪ MUSIC ON" if music_on else "♪ off", 44)
+					_pop("♪ MUSIC ON · faster as you go" if music_on else "♪ off", 44)
 				KEY_D:
 					var on := not bool(voice.get("on", false))
 					_send({"kind": "voice", "on": on})
@@ -513,8 +519,6 @@ func _unhandled_input(e: InputEvent) -> void:
 						"target": _target() if _target() != "" else null, "home": home if home != "" else null})
 					energy = min(energy + 6.0, 45.0)
 					_boom()
-					if music:
-						music.drop()
 					_pop(["SENT", "LAUNCHED", "GONE", "WHOOSH", "NEXT!"][randi() % 5], 54)
 					_set_input("")
 					images.clear()
@@ -678,6 +682,8 @@ func _verdict(good: bool) -> void:
 
 
 func _burst() -> void:
+	if music:  # every send (⏎, ⌘⏎, run-when-ready, voice) is a drop
+		music.drop()
 	var c := get_viewport_rect().size * Vector2(0.3, 0.6)
 	if selected != "" and bubble_pos.has(selected):
 		c = bubble_pos[selected]
@@ -990,7 +996,12 @@ func _draw() -> void:
 	px += _pill(Vector2(px, 25), "%d keys/s" % _rate(), ink, 15, _rate() >= 6) + 10
 	var mach: float = energy / 10.0
 	px += _pill(Vector2(px, 25), "MACH %.1f" % mach, Color.from_hsv(fmod(hue + 0.5, 1.0), 0.7, 1.0), 15, mach >= 1.0) + 10
-	px += _pill(Vector2(px, 25), "♪ on" if music_on else "♪ off ⌘M", Color(0.55, 0.9, 0.8), 15, music_on) + 10
+	var mtxt := "♪ off ⌘M"
+	if music and music.err != "":
+		mtxt = "♪ needs numpy"
+	elif music_on:
+		mtxt = "♪ %d bpm" % (music.bpm() if music else 126)
+	px += _pill(Vector2(px, 25), mtxt, Color(0.55, 0.9, 0.8), 15, music_on) + 10
 	if voice.get("on", false):
 		var vc := Color(1.0, 0.36, 0.62).lerp(Color.WHITE, 0.3 + 0.3 * sin(t * 6.0))
 		px += _pill(Vector2(px, 25), "● listening · " + _clip(str(voice.get("mic", "")), 18), vc, 15, true) + 10
@@ -1240,6 +1251,8 @@ func _draw_picker(W: float, H: float) -> void:
 
 
 func _voice_phrase(text: String) -> void:
+	if music:
+		music.touch()
 	# A spoken phrase: mid-line it joins the line (speech refines what you're
 	# typing); on an empty line it goes out as its own prompt.
 	if input.strip_edges() != "":
@@ -1453,7 +1466,7 @@ func _draw_help(W: float, H: float) -> void:
 		["⌘I", "bring in any Claude already running in the Cove"],
 		["⌘H", "pin the selected agent as home: lines typed with nothing selected go to it"],
 		["⌘⌫", "dismiss the selected bubble (stops its agent)"],
-		["⌘M", "music on/off: layers build as you type faster, every key plays a note, ⏎ drops"],
+		["⌘M", "music on/off: layers build as you type faster, keys play notes (one per 16th), sends drop, keep it up and it shifts up a gear"],
 		["⌘D", "voice on/off: talk while you type; a pause ends a phrase, which joins your line or goes out as a prompt"],
 		["⌘Z", "take back the last card you ran (within 30 s); the card comes back"],
 		["⌘↑ ⌘↓", "scroll the answer"],

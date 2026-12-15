@@ -20,7 +20,7 @@ BEAT = 60.0 / BPM
 BAR = 4 * BEAT
 BARS = 4
 N = int(round(BARS * BAR * SR))
-VERSION = "3"
+VERSION = "4"
 CHORDS = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]]  # Am F C G (midi)
 ROOTS = [45, 41, 48, 43]
 PENTA = [69, 72, 74, 76, 79, 81, 84, 86, 88, 91]  # A minor pentatonic, A4..G6
@@ -81,7 +81,7 @@ def norm(x, peak):
     return x / m * peak
 
 
-def write(path, x, stereo=False):
+def write(path, x):
     x = np.clip(x, -1, 1)
     data = (x * 32767).astype("<i2")
     with wave.open(path, "wb") as w:
@@ -136,7 +136,7 @@ def stem_bass():
     e8 = BEAT / 2
     n = int(e8 * SR)
     for i in range(BARS * 8):
-        b = int(i * e8 // BAR) % BARS
+        b = (i // 8) % BARS  # integer: float floor put bar 4's downbeat in bar 3
         m = ROOTS[b] + (12 if i % 2 else 0)
         sig = saw(hz(m), n) + 0.6 * saw(hz(m), n, 0.004)
         sig *= env(n, 0.004, 0.09, 0.35, e8 - 0.02, 0.02)
@@ -149,7 +149,7 @@ def stem_arp():
     s16 = BEAT / 4
     n = int(s16 * 1.6 * SR)
     for i in range(BARS * 16):
-        b = int(i * s16 // BAR) % BARS
+        b = (i // 16) % BARS
         tones = CHORDS[b] + [CHORDS[b][0] + 12]
         m = tones[i % 4] + 12
         sig = saw(hz(m), n) * env(n, 0.002, 0.07, 0.0, s16 * 1.5, 0.02)
