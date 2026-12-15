@@ -75,6 +75,7 @@ def read_board():
 
 
 AGENT_PROFILE_BIN = os.path.expanduser("~/.local/bin/agent-profile")
+AGENT_PROFILE_HOSTS = set(os.environ.get("COVE_AGENT_PROFILE_HOSTS", "aws-dev kirans-macbook-pro").split())
 
 
 def my_session():
@@ -1236,8 +1237,11 @@ def _call_tool(name, args):
         # A plain `claude` child starts on the account agent-profile picks (its
         # `use` choice, `auto`: the one with the most usage left), not on
         # whatever ~/.claude is logged into, which may be out.
-        if re.match(r"^claude(\s|$)", command) and (host or os.path.exists(AGENT_PROFILE_BIN)):
-            command = "agent-profile run" + command[len("claude"):]
+        # Only where agent-profile takes `run -- ARGS` (this Mac, and the hosts
+        # it was rolled out to); elsewhere (vibux's older one) plain claude.
+        if re.match(r"^claude(\s|$)", command) and \
+                (host in AGENT_PROFILE_HOSTS if host else os.path.exists(AGENT_PROFILE_BIN)):
+            command = "agent-profile run --" + command[len("claude"):]
         if args.get("prompt"):
             if not command:
                 raise ValueError("prompt needs a command to hand it to (e.g. 'claude')")
