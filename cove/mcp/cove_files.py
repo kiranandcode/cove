@@ -200,7 +200,8 @@ class Touches:
 def _claude(pid, touches):
     try:
         with open(os.path.expanduser("~/.claude/sessions/%d.json" % pid)) as f:
-            sid = json.load(f).get("sessionId", "")
+            # first JSON value only: Claude rewrites this file without truncating it
+            sid = json.JSONDecoder().raw_decode(f.read().lstrip())[0].get("sessionId", "")
     except (OSError, ValueError):
         return ""
     if not sid:

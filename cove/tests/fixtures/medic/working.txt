@@ -1,0 +1,32 @@
+❯ cvibefox integration deeper itnegration with all paps edeeper deeper deepr als fasters tartup faster dismi… 
+  Ran 1 shell command 
+
+⏺ The new build is installed and running. One part is untested: Vibefox history and bookmarks only show up
+  once the panel is open on your screen. My test mode doesn't open it that way, so I couldn't check them in
+  the app itself. Type "lean" and tell me if any history or bookmarks appear.
+
+  Faster:
+  - Opening: opening the panel 8 times in a row off screen took about 25 ms each, with or without the glass
+    effect. Your real presses are around 130 ms. Part of the gap was that every ⌘Space re-ran all your source
+    scripts and rebuilt the list about 0.3 s later, right as you started typing. That no longer happens: the
+    sources refresh every 30 s, only while the panel is hidden, and only rebuild the list if something
+    changed.
+  - Closing: pressing Enter now hides the panel first and then opens the thing. Before, it waited for the app
+    or URL to start opening.
+  - Not fixed: the occasional 0.4–0.9 s opens and last night's 1–5 s typing stall. Pausing 45 s between opens
+    didn't reproduce the slow first open, so I don't know the cause yet. The log keeps timing every press.
+    When it happens, tell me roughly when and I'll find it.
+
+  Deeper integration:
+  - Vibefox: bookmarks and history are searched as you type, alongside the open tabs. This uses a new kind of
+    source: programs in ~/.config/searchlib/live/ that get your query and must answer within 1.5 s. Their
+    results arrive about half a second after you stop typing and join the list without moving what's already
+    on screen.
+  - System Settings: about 20 panes (Wi-Fi, Bluetooth, Displays, Keyboard Shortcuts, Privacy & Security and
+    others), each opening its pane directly.
+  - Shortcuts: your macOS Shortcuts are se Jump to bottom (click) ↓ ne. You have 1.
+                                                                      new task? /clear to save 161.3k tokens
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)

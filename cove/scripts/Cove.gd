@@ -470,6 +470,9 @@ func _build_world() -> void:
 	_world.y_sort_enabled = true
 	add_child(_world)
 
+	_shog = preload("res://scripts/Shoggoths.gd").new()
+	_world.add_child(_shog)
+
 
 # Idle frame cap: rendering the whole board at full rate was the Cove's main
 # idle CPU cost (~a core with 120 termlings) even with nothing moving. After
@@ -531,6 +534,7 @@ func _process(delta: float) -> void:
 	if _target_id != -1 and not _groups.has(_target_id):
 		_end_target(false)
 	_bd_tick(delta)
+	_shog_tick(delta)
 	_state_accum += delta
 	if _state_accum > 0.2:
 		_state_accum = 0.0
@@ -2322,6 +2326,7 @@ func _ls_loop() -> void:
 			watchdog_tick = 0
 			var wd := ProjectSettings.globalize_path("res://cove-watchdog.py")
 			_create_process("/usr/bin/python3", [wd])
+			_medic_check()
 		var out := []
 		OS.execute(kitten_exe, ["@", "--to", kitty_socket, "ls"], out, false)
 		var txt: String = out[0] if out.size() > 0 else ""
@@ -3215,6 +3220,9 @@ func _exec_command(c: Dictionary) -> String:
 			_take_shot(path, c.get("rect", null), float(c.get("max", 1600)))
 		"dismiss":
 			_drop_note(int(c.get("id", -1)))
+		"shoggoth":
+			# Send the shoggoths on a chore now: janitor | tidy | medic.
+			return _shog_chore(str(c.get("job", "")), true)
 		var other:
 			return "unknown command: %s" % str(other)
 	return ""
@@ -8627,6 +8635,9 @@ func _bd_build_ui() -> void:
 	_bd_snap_btn = _bd_button("🧲", "Always snap to shapes and termlings (or hold ⌘ while dragging)", _bd_toggle_snap)
 	hb.add_child(_bd_snap_btn)
 	hb.add_child(_bd_button("?", "Keyboard shortcuts (?)", _bd_toggle_help, false))
+	var shog_btn := _bd_button("🐙", "Shoggoths: send them on a chore", func(): pass, false)
+	shog_btn.pressed.connect(func(): _shog_menu_open(shog_btn))
+	hb.add_child(shog_btn)
 
 	# Who has the keyboard: a termling's shell, or the board.
 	_bd_hint = Label.new()
@@ -12279,3 +12290,314 @@ func _poll_reports() -> void:
 	_next_report_poll_ms = now + 5000
 	_report_worker_pid = _create_process("/bin/sh", ["-c", 'exec /usr/bin/python3 "$1" >>/tmp/cove-reports.log 2>&1',
 		"cove-reports", ProjectSettings.globalize_path("res://mcp/cove_reports.py")])
+
+
+# --- shoggoths: chores done where you can see them (Shoggoths.gd) ------------
+#
+# medic    every ~30s (the ls thread asks cove_profiles.py medic): a Claude whose
+#          last turn hit a usage limit and has sat there since is moved, in place,
+#          to an account with usage; the copy prompt is answered for it. Stuck
+#          is read off the screen (and, locally, the limit hook), so cove-remote
+#          agents move too: on their host, to the same account's config dir there.
+#          If a move fails, the termling goes in your "needs you" queue.
+# janitor  every 15 min, or from the 🐙 menu: arrows whose termling or shape is
+#          gone for good, and empty frames whose owning termling is gone. Each
+#          removal is its own ⌘Z step. From the menu it ends by opening the
+#          termling review (⇧⌘R), where closing termlings stays your call.
+# tidy     from the 🐙 menu only: a frame more than twice the size of what lives
+#          in it shrinks to fit, keeping a termling's width of room to wander.
+# Log: /tmp/cove-shoggoths.log; the switches themselves go to /tmp/cove-profiles.log.
+const SHOG_JANITOR_S := 900.0
+const SHOG_SETTLE_S := 120.0      # after launch, before sessions/zones are trusted
+const SHOG_SWEEP_MAX := 40        # chores queued per sweep; the next sweep goes on
+const MEDIC_RETRY_S := 600.0
+var _shog                          # Shoggoths.gd (untyped: its own methods)
+var _shog_since := 0.0
+var _shog_janitor_in := SHOG_SETTLE_S
+var _shog_review_after := false
+var _shog_menu: PopupMenu
+var _medic_tried := {}            # agent pid -> when the medic last moved it
+var _shog_empty_since := {}       # frame id -> when the janitor first saw it empty
+const SHOG_EMPTY_S := 600.0
+
+
+func _shog_tick(delta: float) -> void:
+	_shog_since += delta
+	_shog_janitor_in -= delta
+	if _shog_janitor_in <= 0.0:
+		_shog_janitor_in = SHOG_JANITOR_S
+		_shog_chore("janitor", false)
+	if _shog_review_after and not _shog.busy():
+		_shog_review_after = false
+		_termling_review.show_review(false)
+	if _shog.busy():
+		_last_input_ms = Time.get_ticks_msec()   # keep the frame rate up while they move
+
+
+func _shog_chore(job: String, manual: bool) -> String:
+	match job:
+		"janitor":
+			var n := _shog_janitor(manual)
+			if manual:
+				_shog_review_after = true
+			return "" if n >= 0 else "the board is still settling; try again in a minute"
+		"tidy":
+			_shog_tidy()
+		"medic":
+			_ls_mutex.lock()
+			var d: Dictionary = _ls_data.duplicate(true)
+			_ls_mutex.unlock()
+			WorkerThreadPool.add_task(func(): _medic_run(d))
+		_:
+			return "shoggoth job is janitor, tidy or medic"
+	return ""
+
+
+func _shog_menu_open(btn: Control) -> void:
+	if _shog_menu == null:
+		_shog_menu = PopupMenu.new()
+		_menu_layer().add_child(_shog_menu)
+		_shog_menu.id_pressed.connect(func(id): _shog_chore(["janitor", "tidy", "medic"][id], true))
+	var m := _shog_menu
+	m.clear()
+	m.add_item("🧹 Sweep the board (dead arrows, orphan frames)", 0)
+	m.add_item("📐 Tidy frames far bigger than what's in them", 1)
+	m.add_item("🩺 Move agents stuck on a usage limit", 2)
+	_style_menu(m)
+	var r := btn.get_global_rect()
+	m.popup(Rect2i(Vector2i(r.position + Vector2(0, -8 - m.get_contents_minimum_size().y)), Vector2i.ZERO))
+
+
+# Beside a termling, on its ground line: where a shoggoth stands to work on it.
+func _shog_spot(id: int) -> Vector2:
+	var g = _groups[id]
+	var tr = _bd_term_rect(_bd_term_key(id))
+	var half: float = (tr.size.x * 0.5 if tr != null else 160.0) + 70.0
+	return g.get_ground_pos() + Vector2(half, 0)
+
+
+# --- medic ---
+
+# On the ls thread (no scene access): which Claude agents are stuck on a usage
+# limit. The answer goes to the main thread, which sends the shoggoths.
+func _medic_check() -> void:
+	_ls_mutex.lock()
+	var d: Dictionary = _ls_data.duplicate(true)
+	_ls_mutex.unlock()
+	_medic_run(d)
+
+
+func _medic_run(d: Dictionary) -> void:
+	var args := [ProjectSettings.globalize_path("res://cove_profiles.py"), "medic"]
+	for pane in d:
+		var info: Dictionary = d[pane]
+		if str(info.get("agent", "")) == "claude" and int(info.get("pid", -1)) > 0 \
+				and str(info.get("session", "")) != "":
+			args.append("%s:%d:%d" % [info["session"], int(info["pid"]), int(pane)])
+	if args.size() == 2:
+		return
+	var out := []
+	OS.execute("/usr/bin/python3", args, out)
+	var plan = JSON.parse_string(str(out[0]) if out.size() > 0 else "")
+	if plan is Array and not plan.is_empty():
+		_shog_medic.call_deferred(plan)
+
+
+func _shog_medic(plan: Array) -> void:
+	var now := Time.get_unix_time_from_system()
+	for p in plan:
+		var pid := int(p.get("pid", -1))
+		if now - float(_medic_tried.get(pid, 0.0)) < MEDIC_RETRY_S:
+			continue
+		var id := _bd_term_id("term:" + str(p.get("session", "")))
+		if id == -1:
+			continue
+		var to := str(p.get("to", ""))
+		var args := [ProjectSettings.globalize_path("res://cove_profiles.py"), "switch",
+			str(p["session"]), to, str(pid), str(int(p.get("pane", -1))), "--auto-copy"]
+		if str(p.get("host", "")) != "":   # a cove-remote agent: stopped and resumed on its host
+			args += ["--host", str(p["host"]), "--rpid", str(int(p.get("rpid", -1)))]
+		var run := func():
+			# The switch checks again, restarts it and answers the copy prompt;
+			# how that went is in /tmp/cove-profiles.log, so say only what was done.
+			_create_process("/bin/sh", ["-c", "exec /usr/bin/python3 \"$0\" \"$@\" >>/tmp/cove-profiles.log 2>&1"] + args)
+			return "restarting it on " + to
+		if _shog.add_job("medic:%d" % pid, _shog_spot(id), "🩺 %s ran out → %s" % [p.get("from", ""), to], run, 2.0) \
+				or not _shog.ready_to_work():
+			if not _shog.ready_to_work():
+				run.call()   # no art loaded: do the chore anyway, unseen
+			_medic_tried[pid] = now
+
+
+# --- janitor ---
+
+# Sessions of the termlings on the board, or null while that isn't known yet
+# (just launched, or a termling's session/zone still unlearned): then nothing
+# can be called gone.
+func _shog_live_sessions():
+	if _shog_since < SHOG_SETTLE_S:
+		return null
+	var live := {}
+	for id in _groups:
+		var g = _groups[id]
+		if int(g.terminal.pane_id) >= PAGE_PANE_BASE:
+			continue
+		if not _sessions.has(id) or not _zone_of.has(id):
+			return null
+		live[str(_sessions[id])] = true
+	return live
+
+
+func _shog_dead_ref(ref: String, live: Dictionary) -> bool:
+	if ref == "" or ref.begins_with("term#"):
+		return false   # unbound, or a termling known only by pane id: can't tell
+	if ref.begins_with("term:"):
+		return not live.has(ref.substr(5))
+	if ref.contains(":"):
+		return false   # anchor:<pane>:<id> (Emacs text) or another kind: not ours to judge
+	return not _bd_by_id.has(ref)
+
+
+# An arrow an end of which points at a termling or shape that is gone. Arrows
+# you drew (no owner) only go in a sweep you started from the 🐙 menu.
+func _shog_dead_arrow(s: Dictionary, live: Dictionary, manual := false) -> bool:
+	if str(s.get("type", "")) != "arrow" or bool(s.get("locked", false)):
+		return false
+	if str(s.get("owner", "")) == "" and not manual:
+		return false
+	return _shog_dead_ref(str(s.get("bind_a", "")), live) or _shog_dead_ref(str(s.get("bind_b", "")), live)
+
+
+# An empty frame an agent made: its termling is gone, or (a team frame left
+# over after its children closed) its termling is between turns and the frame
+# has stood empty for SHOG_EMPTY_S, or the sweep is yours (manual). Frames you
+# drew (no owner) are never swept.
+func _shog_orphan_frame(s: Dictionary, live: Dictionary, manual := false) -> bool:
+	if str(s.get("type", "")) != "frame" or bool(s.get("locked", false)):
+		return false
+	var owner := str(s.get("owner", ""))
+	if owner == "" or not _shog_frame_empty(s):
+		_shog_empty_since.erase(str(s.get("id", "")))
+		return false
+	if not live.has(owner):
+		return true
+	var oid := _bd_term_id("term:" + owner)
+	var info: Dictionary = _agents.get(_groups[oid].terminal.pane_id, {}) if _groups.has(oid) else {}
+	if bool(info.get("busy", false)):
+		return false   # mid-turn: it may be about to fill it
+	var sid := str(s["id"])
+	var now := Time.get_unix_time_from_system()
+	if not _shog_empty_since.has(sid):
+		_shog_empty_since[sid] = now
+	return manual or now - float(_shog_empty_since[sid]) >= SHOG_EMPTY_S
+
+
+func _shog_frame_empty(s: Dictionary) -> bool:
+	var sid := str(s["id"])
+	for id in _zone_of:
+		if str(_zone_of[id]) == sid:
+			return false
+	var r := _bd_rect(s)
+	for id in _groups:
+		var tr = _bd_term_rect(_bd_term_key(id))
+		if tr != null and r.has_point(tr.get_center()):
+			return false
+	for o in _bd_shapes:
+		if o != s and o.has("x") and o.has("w") and r.has_point(_bd_rect(o).get_center()):
+			return false
+	return true
+
+
+# Queue the sweep; -1 if the board isn't settled enough to judge.
+func _shog_janitor(manual := false) -> int:
+	var live = _shog_live_sessions()
+	if live == null:
+		return -1
+	var n := 0
+	for s in _bd_shapes:
+		if n >= SHOG_SWEEP_MAX:
+			break
+		var sid := str(s["id"])
+		var pos: Vector2
+		var label := ""
+		if _shog_dead_arrow(s, live, manual):
+			var e := _bd_arrow_ends(s)
+			pos = (Vector2(e[0]) + Vector2(e[1])) * 0.5
+			label = "🧹 arrow to nowhere"
+		elif _shog_orphan_frame(s, live, manual):
+			var r := _bd_rect(s)
+			pos = Vector2(r.get_center().x, r.end.y)
+			label = "🧹 empty frame: " + str(s.get("text", "")).left(28)
+		else:
+			continue
+		if _shog.add_job("sweep:" + sid, pos, label, func(): return _shog_sweep(sid, manual)):
+			n += 1
+	return n
+
+
+func _shog_sweep(sid: String, manual := false) -> String:
+	var live = _shog_live_sessions()
+	var s = _bd_by_id.get(sid, null)
+	if live == null or s == null or _bd_g != "" or _bd_edit_id != "":
+		return "left it"
+	if not (_shog_dead_arrow(s, live, manual) or _shog_orphan_frame(s, live, manual)):
+		return "still in use; left it"
+	_bd_begin()
+	_bd_remove([sid])
+	_bd_commit()
+	return "swept (⌘Z brings it back)"
+
+
+# --- tidy ---
+
+# The rect a frame needs: what lives in it, plus a termling's width of room to
+# wander and a strip for the title. null if it holds nothing.
+func _shog_fit(s: Dictionary):
+	var sid := str(s["id"])
+	var r := _bd_rect(s)
+	var box = null
+	var biggest := Vector2.ZERO
+	for id in _zone_of:
+		if str(_zone_of[id]) != sid or not _groups.has(id):
+			continue
+		var tr = _bd_term_rect(_bd_term_key(id))
+		if tr == null:
+			return null   # a member we can't place: leave the frame alone
+		box = tr if box == null else box.merge(tr)
+		biggest = Vector2(maxf(biggest.x, tr.size.x), maxf(biggest.y, tr.size.y))
+	if box == null:
+		return null
+	for o in _bd_shapes:
+		if o != s and o.has("x") and o.has("w") and r.has_point(_bd_rect(o).get_center()):
+			box = box.merge(_bd_rect(o))
+	var want: Rect2 = box.grow_individual(biggest.x * 0.5 + 40, 70, biggest.x * 0.5 + 40, biggest.y * 0.5 + 40)
+	return want.intersection(r)
+
+
+func _shog_tidy() -> void:
+	for s in _bd_shapes:
+		if str(s.get("type", "")) != "frame" or bool(s.get("locked", false)) or _bd_rot(s) != 0.0:
+			continue
+		var want = _shog_fit(s)
+		var r := _bd_rect(s)
+		if want == null or r.get_area() < 2.0 * want.get_area():
+			continue
+		var sid := str(s["id"])
+		_shog.add_job("tidy:" + sid, Vector2(r.end.x - 40, r.end.y), "📐 this frame is mostly empty",
+			func(): return _shog_trim(sid), 1.6, "think")
+
+
+func _shog_trim(sid: String) -> String:
+	var s = _bd_by_id.get(sid, null)
+	if s == null or _bd_g != "" or _bd_edit_id != "":
+		return "left it"
+	var want = _shog_fit(s)
+	if want == null:
+		return "left it"
+	_bd_begin()
+	s["x"] = snappedf(want.position.x, 0.1)
+	s["y"] = snappedf(want.position.y, 0.1)
+	s["w"] = snappedf(want.size.x, 0.1)
+	s["h"] = snappedf(want.size.y, 0.1)
+	_bd_commit()
+	return "trimmed (⌘Z puts it back)"

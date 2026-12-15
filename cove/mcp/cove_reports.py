@@ -43,7 +43,10 @@ def claude_session(parent):
     _, descendants = cm._pids_of_session(parent)
     matches = []
     for pid in descendants:
-        info = load(Path.home() / ".claude/sessions" / f"{pid}.json", {})
+        try:   # first JSON value only: Claude rewrites this file without truncating it
+            info = json.JSONDecoder().raw_decode((Path.home() / ".claude/sessions" / f"{pid}.json").read_text().lstrip())[0]
+        except (OSError, ValueError):
+            info = {}
         if info.get("pid") == pid and info.get("kind", "interactive") == "interactive" and info.get("sessionId"):
             matches.append(info)
     if len(matches) != 1:

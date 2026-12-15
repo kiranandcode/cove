@@ -1,0 +1,32 @@
+
+  None of these changes the main sequential trace for ordinary inputs. What remains is code the model leaves
+  out, concurrency, and extreme states, not mistranslated C.
+
+  Would other static-analysis tools help?
+  - Most useful this session: GCC's own typed dump. CBMC, KLEE, Frama-C and Cerberus each type the C with
+    their own front end, and KLEE (via Clang) would type that enum as int and miss it. Since the kernel's
+    compiler defines the real semantics, I'd make the GCC dump diff a standing check.
+  - Concurrency is the main blind spot. A stateless model checker that understands the Linux kernel memory
+    model (GenMC, or Nidhugg) is the tool that would help most. CBMC handled the two-thread extracts only with
+    its safety checks turned off.
+  - Before extending the model: Coccinelle or sparse could scan full upstream for constructs the pipeline
+    mistranslates (anonymous unions, enumerators larger than int, statement expressions).
+  - Not installed: GenMC, Nidhugg, Coccinelle and sparse. Only cbmc, klee, frama-c and goto-cc are available.
+  - More cbmc/klee/Frama-C runs on the existing extracts will add little, because the remaining divergences
+    aren't sequential translation bugs.
+
+  New results are in findings/model-divergences/, and NOTES.txt and AUDIT.json each have a new section for
+  this session.
+
+✻ Cooked for 9m 57s · done Saturday, Nov 14, 5:15 PM
+
+❯ Yes: run the duplicate-initiation case through the full native fixture, and follow it past acceptance       
+  (second response, second session/keypair) to show what actually happens downstream.                         
+  ⎿  You've hit your weekly limit · resets Nov 19, 3am (UTC)
+
+✻ Worked for 0s · done Sunday, Nov 15, 2:49 AM
+                                                                      ✔ Update installed · Restart to update
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ status
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

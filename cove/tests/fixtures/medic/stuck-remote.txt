@@ -1,0 +1,32 @@
+
+
+  Listed 1 directory 
+
+⏺ Both workspaces are gone. One temporary benchmark directory was left on the box; removing it:
+
+  Ran 1 shell command 
+
+⏺ The cleanup is finished.
+
+  - MBP: the overcap and overcap2 workspaces are removed, and there are 22 GB free (the floor is 10 GB).
+  - Box: the copy of the production store is gone, and no temporary benchmark directories are left.
+  - Still on the box: /root/overcap (530 MB) holds the build used for the limits test and the benchmark. I'll
+    delete it unless you want the benchmark rerun on it.
+
+  Your decision on production's default still stands: child planning, as landed in change 641 (about 14 s more
+  per landing, and an over-cap landing fails alone), or --plan-in-process (today's speed, and an over-cap
+  landing stops the daemon again).
+
+✻ Brewed for 16s · done 8:57 AM
+
+❯ lead: sorry for the wait. Decision: child planning (change 641) as production's default. An over-cap        
+  landing failing alone, with the server still up, is worth about 14 s per landing; that's small next to      
+  today's queue waits. Keep --plan-in-process as an option only. It ships with the next deploy. Next: P2 is   
+  designing parallel planning (plan on a snapshot, commit serially). Your child-planning process is the       
+  natural place for it, so coordinate with P2 (cove-924625921) and offer that design as the base.             
+  ⎿  You've hit your weekly limit · resets Dec 16 at 10pm (America/New_York)
+                             new task? /clear to save 241.2k tokens · ✔ Update installed · /restart to apply
+ lead: D17: your recommendation (extend the retry check to P4-rewritten landings, prove land_twice wi (Bran… ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)

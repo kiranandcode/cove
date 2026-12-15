@@ -1,0 +1,32 @@
+  - Next: S2 is repacking the older-tools version of the 720×480 bars. When I checked at 22:18, that wasn't
+    committed yet.
+
+  I took your "Nope" as the answer to whether the picture dropped out, not to whether S can load that version,
+  so I've told S not to load it until you say so.
+
+  Can S load the nextpnr-built 720×480 colour bars once, as a comparison only, when they pass the loader
+  checks and you're watching?
+
+∷ Ran 10 stop hooks 
+  ⎿  Stop hook reported a problem
+     failure-modes: read /Users/kirancodes/.local/share/skills/failure-modes/SKILL.md (the failure-modes 
+     skill) and do the following. RECORD: the user's last message may be a correction. Decide whether it 
+     corrected your work; if it did, record the failure class as an entry (SKILL.md, 'Recording a correction')
+     and tell the user in one line. If it was not a checkable correction, do nothing for this part. If 
+     neither applies after a look, stop without comment.
+
+⏺ No failure mode to record: you were answering my question about whether the picture was steady, not
+  correcting my work. The comparison load still needs your yes or no.
+
+✻ Churned for 23s · done Monday 10:18 PM
+
+❯ u still wokrin status?                                                                                      
+  ⎿  You've hit your weekly limit · resets Dec 19 at 3am (America/New_York)
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at 9pm
+    3. Switch to usage credits
+
+  enter to confirm · esc to cancel
