@@ -122,6 +122,10 @@ func _load() -> void:
 	for m in [69, 72, 74, 76, 79, 81, 84, 86, 88, 91]:
 		plucks[m] = _wav("pluck-%d" % m, false)
 	impact = _wav("impact", false)
+	if impact == null or plucks.values().has(null):
+		err = "music: missing one-shot wavs (python3 + numpy needed)"
+		printerr(err)
+		return
 	player = AudioStreamPlayer.new()
 	player.stream = sync
 	player.bus = "Music"
@@ -152,6 +156,9 @@ func _start() -> void:
 	# fresh state, and every playing layer fades in from silence over a beat
 	pending_plucks.clear()
 	last_pluck_at = -1.0
+	up_since = -1.0
+	down_since = -1.0
+	gear_bar = -1
 	var now := _now()
 	last_t = now
 	for i in 6:
@@ -191,12 +198,14 @@ func key() -> void:
 	if not (ready_ok and enabled):
 		return
 	var c := _clock()
-	var next16: float = ceil(c / S16 - 0.001) * S16      # stream time of the next 16th
+	var lead := AudioServer.get_output_latency() * _speed()  # it can't be heard sooner than this
+	var n16 := int(ceil((c + lead) / S16 - 0.001))         # the next 16th it can land on
+	var next16 := n16 * S16
 	var at := last_key + (next16 - c) / _speed()          # when the listener hears it
 	if absf(at - last_pluck_at) < S16 / _speed() * 0.5:
 		return  # one pluck per 16th; extra keys just feed the energy
 	last_pluck_at = at
-	var tones: Array = CHORD_TONES[int(fposmod(next16, LOOP) / BAR) % 4]  # the chord under that 16th
+	var tones: Array = CHORD_TONES[(n16 / 16) % 4]  # the chord under that 16th (integer: float floor misfiled bar 4)
 	pending_plucks.append({"at": at, "m": tones[randi() % tones.size()]})
 
 
@@ -248,7 +257,7 @@ func update(energy: float, keys_per_s: int) -> void:
 			_play(plucks[pp.m], -8.0 + randf() * 2.0, _speed())
 			pending_plucks.erase(pp)
 	var c := _clock()
-	_gears(energy, now, c)
+	_gears(energy, now, fposmod(c + AudioServer.get_output_latency() * _speed(), LOOP))
 	# which layers: energy with hysteresis, floored by a send's force, held by the afterglow
 	var e := energy
 	if now < force_until:
@@ -310,8 +319,6 @@ func _gears(energy: float, now: float, c: float) -> void:
 	else:
 		return
 	player.pitch_scale = _speed()
-	pending_plucks.clear()  # their timing was for the old speed
-	last_pluck_at = -1.0
 
 
 func _db(i: int, now: float) -> float:
