@@ -23,6 +23,11 @@
    It moves nothing itself: the Cove does, exactly as on its 30 s tick.
 
     python3 tests/e2e_medic.py [--wait 300]
+    python3 tests/e2e_medic.py --provoke SESSION [--text MSG] [--wait 300]
+
+--provoke makes a case: it types MSG (default: just Enter, sending whatever is
+in the box) into an idle Claude termling whose account is out, waits for the
+usage limit to show, then runs the checks in 3 on that agent alone.
 
 Exit 0: every planned agent checked out. 1: a check failed, or a case could not
 be checked. 2: nothing was stuck, so nothing was tested (said, not passed).
@@ -130,8 +135,72 @@ def reply_to(req, wait=10.0):
     return None
 
 
+def provoke(sess, text, wait):
+    st = json.load(open(os.path.join(DIR, "state.json")))
+    t = next((t for t in st["terminals"] if t.get("session") == sess), None)
+    if t is None or t.get("agent") != "claude":
+        print("FAIL: %s isn't a Claude termling on the board" % sess)
+        return 1
+    pane, link = int(t["pane_id"]), cp.remote_link(sess)
+    if link:
+        r = cp.remote_call(link["host"], "inspect", int(link.get("pid", -1)))
+        if r.get("error"):
+            print("FAIL: inspect on %s: %s" % (link["host"], r["error"]))
+            return 1
+        cur = cp.email_profile(r["email"])
+        item = {"session": sess, "pane": pane, "pid": -1, "host": link["host"], "rpid": int(link["pid"])}
+    else:
+        pid = claude_pid_in(sess)
+        cur = cp.claude_session_info(pid).get("profile", "")
+        item = {"session": sess, "pane": pane, "pid": pid}
+    if cur not in cp.limits():
+        print("FAIL: %s runs on %r, which isn't out: typing would just start a turn" % (sess, cur))
+        return 1
+    to, why = cp.pick(cur)
+    if to in cp.limits():
+        print("NOT TESTED: every account is out; nowhere to move it")
+        return 2
+    item.update({"from": cur, "to": to, "to_email": cp.profile_email(to) if link else ""})
+    lines = cp.screen_lines(pane)
+    before = nudges(lines)
+    print("claude in %s runs on %s (out); expect it moved to %s%s" % (sess, cur, to, " on " + link["host"] if link else ""))
+    k, sock = cp._kitten()
+    if text:
+        subprocess.run([k, "@", "--to", sock, "send-text", "--match", "id:%d" % pane, text], timeout=10)
+        time.sleep(0.5)
+    subprocess.run([k, "@", "--to", sock, "send-text", "--match", "id:%d" % pane, "\r"], timeout=10)
+    start = time.time()
+    while time.time() < start + 90:
+        time.sleep(2)
+        l2 = cp.screen_lines(pane)
+        if cp.screen_dialog(l2) or cp.screen_limit(l2):
+            print("  limit on screen after %.0fs" % (time.time() - start))
+            break
+    else:
+        print("FAIL: no usage limit showed within 90s of sending")
+        return 1
+    end = time.time() + wait
+    while time.time() < end:
+        time.sleep(5)
+        l2 = cp.screen_lines(pane)
+        acct, gone, err = now_on(item)
+        want = item["to_email"] or to
+        dialogs = cp.screen_dialog(l2) or cp.account_dialog(l2[-40:]) is not None
+        if acct == want and gone and not dialogs and took_up_work(l2, before):
+            print("  ok   moved to %s, old process gone, working again (%.0fs after the limit)" % (acct, time.time() - start))
+            return 0
+    print("  FAIL after %.0fs: account %r (wanted %s), old process %s, dialog: %s%s" % (
+        wait, acct, want, "gone" if gone else "STILL RUNNING", bool(dialogs), ", error: " + err if err else ""))
+    for l in [l for l in l2 if l.strip()][-6:]:
+        print("         | " + l[:110])
+    return 1
+
+
 def main():
     wait = float(sys.argv[sys.argv.index("--wait") + 1]) if "--wait" in sys.argv else 300.0
+    if "--provoke" in sys.argv:
+        text = sys.argv[sys.argv.index("--text") + 1] if "--text" in sys.argv else ""
+        return provoke(sys.argv[sys.argv.index("--provoke") + 1], text, wait)
     st = json.load(open(os.path.join(DIR, "state.json")))
     names = {t["session"]: (t.get("name") or t["session"])[:26] for t in st["terminals"]}
     agents, cases, bad, screens, boxes = [], [], [], {}, 0
