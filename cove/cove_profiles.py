@@ -75,12 +75,53 @@ def names():
 
 
 def selected():
+    """The agent-profile choice; `auto` resolves to the account with the most left."""
     try:
         with open(SELECTION) as f:
             n = f.readline().strip()
-        return n if NAME_RE.match(n) else "default"
     except OSError:
         return "default"
+    if n == "auto":
+        b = best_by_usage()
+        return b or "default"
+    return n if NAME_RE.match(n) else "default"
+
+
+_USAGE = {"at": 0.0, "rows": []}
+
+
+def usage_rows():
+    """agent-profile's view of each account: weekly use from the dashboard plus
+    these limit records ([] if agent-profile can't say). Cached a minute here;
+    agent-profile caches the dashboard read for 5."""
+    if time.time() - _USAGE["at"] < 60:
+        return _USAGE["rows"]
+    rows = []
+    try:
+        r = subprocess.run([AGENT_PROFILE, "usage", "--json"], capture_output=True, text=True, timeout=30)
+        rows = json.loads(r.stdout) if r.returncode == 0 else []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        rows = []
+    _USAGE.update(at=time.time(), rows=rows)
+    return rows
+
+
+def used_pct(name):
+    for r in usage_rows():
+        if r.get("name") == name:
+            return r.get("pct")
+    return None
+
+
+def best_by_usage(exclude=()):
+    """The logged-in account, not out, with the least used this week."""
+    out = limits()
+    ok = [r for r in usage_rows() if r.get("logged_in") and not r.get("out")
+          and r["name"] not in out and r["name"] not in exclude and NAME_RE.match(r["name"])]
+    if not ok:
+        return None
+    return min(ok, key=lambda r: (r["pct"] if r.get("pct") is not None else 50,
+                                  r.get("resets") or 9e18, r.get("default", False)))["name"]
 
 
 # --- limits --------------------------------------------------------------------
@@ -225,6 +266,9 @@ def pick(prefer):
         return prefer, ""
     why = ("%s is out until %s" % (prefer, until_label(out[prefer]["until"]))) if prefer in out \
         else "%s isn't logged in" % prefer
+    b = best_by_usage(exclude=(prefer,))
+    if b and b in names():
+        return b, why
     for n in [selected()] + names():
         if n != prefer and n not in out and logged_in(n):
             return n, why

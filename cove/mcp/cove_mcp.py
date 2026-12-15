@@ -74,6 +74,9 @@ def read_board():
     return _load(BOARD, {"shapes": []})
 
 
+AGENT_PROFILE_BIN = os.path.expanduser("~/.local/bin/agent-profile")
+
+
 def my_session():
     return os.environ.get("COVE_SESSION", "")
 
@@ -1230,6 +1233,11 @@ def _call_tool(name, args):
             lin[child]["arrow"] = res["arrow"]
             write_lineage(lin)
         command = str(args.get("command") or "").strip()
+        # A plain `claude` child starts on the account agent-profile picks (its
+        # `use` choice, `auto`: the one with the most usage left), not on
+        # whatever ~/.claude is logged into, which may be out.
+        if re.match(r"^claude(\s|$)", command) and (host or os.path.exists(AGENT_PROFILE_BIN)):
+            command = "agent-profile run" + command[len("claude"):]
         if args.get("prompt"):
             if not command:
                 raise ValueError("prompt needs a command to hand it to (e.g. 'claude')")
@@ -1255,7 +1263,7 @@ def _call_tool(name, args):
             _type(ct, command, True)
             _mark_sent(child)
             res["typed"] = command
-            if re.match(r"^\s*claude\b", inner):
+            if re.match(r"^\s*(\S*/)?(claude\b|agent-profile\s+run\b)", inner):
                 res.update(_settle_claude(ct, _same_project(cwd, t.get("cwd", "")),
                                           bool(args.get("auto_mode", True))))
                 if res["trust_prompt"]:

@@ -18,7 +18,9 @@ class Medic(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.saved = (cp.LIMITS, cp.names, cp.config_dir, cp.logged_in, cp.selected, cp.STATE,
-                      cp.screen_lines, cp.remote_link, cp.remote_call, cp.profile_email)
+                      cp.screen_lines, cp.remote_link, cp.remote_call, cp.profile_email, cp.usage_rows)
+        self.usage = []
+        cp.usage_rows = lambda: self.usage
         cp.screen_lines = lambda pane: self.screens.get(pane, [])
         cp.remote_link = lambda sess: self.links.get(sess, {})
         cp.remote_call = lambda host, *a, **k: self.remote(host, *a)
@@ -35,7 +37,21 @@ class Medic(unittest.TestCase):
 
     def tearDown(self):
         (cp.LIMITS, cp.names, cp.config_dir, cp.logged_in, cp.selected, cp.STATE,
-         cp.screen_lines, cp.remote_link, cp.remote_call, cp.profile_email) = self.saved
+         cp.screen_lines, cp.remote_link, cp.remote_call, cp.profile_email, cp.usage_rows) = self.saved
+
+    def test_pick_skips_a_nearly_used_account_for_the_least_used(self):
+        # leannyc ran out; default is at 99% this week, basis at 11%: go to basis.
+        cp.record_limit("leannyc", "You've hit your limit · resets 9pm")
+        self.usage = [dict(name="default", logged_in=True, out=False, pct=99, resets=0),
+                      dict(name="basis", logged_in=True, out=False, pct=11, resets=0),
+                      dict(name="leannyc", logged_in=True, out=True, pct=100, resets=0)]
+        self.assertEqual(cp.pick("leannyc")[0], "basis")
+
+    def test_pick_never_picks_an_account_the_dashboard_says_is_out(self):
+        cp.record_limit("leannyc", "You've hit your limit · resets 9pm")
+        self.usage = [dict(name="default", logged_in=True, out=True, pct=100, resets=0),
+                      dict(name="basis", logged_in=True, out=False, pct=40, resets=0)]
+        self.assertEqual(cp.pick("leannyc")[0], "basis")
 
     def remote(self, host, cmd, pid, *rest):
         return {"email": "leannyc@x", "sid": "r1", "ccd": "/h/.autopilot/claude/leannyc@x",
