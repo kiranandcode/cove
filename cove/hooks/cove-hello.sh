@@ -16,8 +16,14 @@ case "$SESS" in
 cove-[0-9]*)
 	AGENTS="$HOME/.local/state/cove/agents"
 	mkdir -p "$AGENTS"
-	printf '%s' "$INPUT" | jq -c --arg now "$(date +%s)" \
-		'{agent: "claude", id: .session_id, cwd: .cwd, source: .source, time: ($now | tonumber)}' \
+	# profile: the agent-profile account it runs under, so a resume can go back
+	# to it (or to another one when it's out of usage: cove_profiles.py).
+	# The config dir is what decides the account (VIBUX_AGENT_PROFILE can leak into
+	# a child shell that then runs plain `claude`).
+	PROFILE=default
+	case "${CLAUDE_CONFIG_DIR%/}" in */agent-profiles/claude/*) PROFILE=$(basename "${CLAUDE_CONFIG_DIR%/}") ;; esac
+	printf '%s' "$INPUT" | jq -c --arg now "$(date +%s)" --arg p "$PROFILE" \
+		'{agent: "claude", id: .session_id, cwd: .cwd, source: .source, profile: $p, time: ($now | tonumber)}' \
 		> "$AGENTS/$SESS.json.tmp" 2>/dev/null && mv "$AGENTS/$SESS.json.tmp" "$AGENTS/$SESS.json"
 	;;
 esac

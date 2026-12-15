@@ -12,7 +12,7 @@ cove-wake.py into the termling, which resumes the same conversation in place
 the moment the termling is typed into or scrolled.
 
 The agent's own records decide, and anything unclear leaves it running:
-  claude    ~/.claude/sessions/PID.json: "idle" (not busy / waiting / shell) for MIN_IDLE_S
+  claude    <config dir>/sessions/PID.json: "idle" (not busy / waiting / shell) for MIN_IDLE_S
   codex     the one rollout in ~/.codex/sessions for its cwd written since it started,
             quiet for MIN_IDLE_S
   opencode  the one session in opencode.db for its cwd updated since it started,
@@ -23,6 +23,8 @@ import glob, json, os, signal, sqlite3, subprocess, sys, time
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cove_profiles
 KITTEN = os.environ.get("COVE_KITTEN") or os.path.join(
     HERE, "..", "kitty", "launcher", "kitty.app", "Contents", "MacOS", "kitten")
 SOCK = os.environ.get("COVE_KITTY_SOCKET", "unix:/tmp/cove-kitty")
@@ -70,17 +72,105 @@ def alone_in_cwd(agent, pid, cwd):
     return True
 
 
+def _proc_tree():
+    procs, kids = {}, {}
+    for line in ps("-Ao", "pid=,ppid=,command=").splitlines():
+        sp = line.split(None, 2)
+        if len(sp) == 3:
+            procs[int(sp[0])] = sp[2]
+            kids.setdefault(int(sp[1]), []).append(int(sp[0]))
+    return procs, kids
+
+
+def _env_of(pid, key):
+    m = __import__("re").search(r"(?:^|\s)%s=(\S+)" % key, ps("-E", "-o", "command=", "-p", str(pid)))
+    return m.group(1) if m else ""
+
+
+def pending_work(pid, info):
+    """Kiran 2026-12-13: "it should be auto resuming if it has monitors or the children make press".
+    An agent idle at its prompt is NOT asleep-able while it still has work in flight:
+      - a Bash command, background job or Monitor still running (a descendant shell from its snapshot);
+      - a recurring /loop or CronCreate job not deleted (session-only: sleeping would lose it);
+      - live child termlings it leads (cove lineage), local or on another host.
+    Returns a short reason, or "" if none."""
+    procs, kids = _proc_tree()
+    stack, seen = list(kids.get(pid, [])), set()
+    while stack:
+        q = stack.pop()
+        if q in seen:
+            continue
+        seen.add(q)
+        if "shell-snapshots/snapshot-" in procs.get(q, ""):
+            return "a shell command or Monitor still running (pid %d)" % q
+        stack.extend(kids.get(q, []))
+    sid = info.get("sessionId") or ""
+    for t in glob.glob(os.path.join(cove_profiles.config_dir(info.get("profile")), "projects", "*", sid + ".jsonl")):
+        try:
+            txt = open(t, errors="replace").read()
+        except OSError:
+            continue
+        made = gone = 0
+        wake = None
+        for line in txt.splitlines():
+            if '"tool_use"' not in line or ('Cron' not in line and 'ScheduleWakeup' not in line):
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            for c in ((e.get("message") or {}).get("content") or []):
+                if not isinstance(c, dict) or c.get("type") != "tool_use":
+                    continue
+                n, inp = c.get("name"), c.get("input") or {}
+                if n == "CronCreate" and inp.get("recurring", True):
+                    made += 1
+                elif n == "CronDelete":
+                    gone += 1
+                elif n == "ScheduleWakeup":
+                    wake = None if inp.get("stop") else (e.get("timestamp"), inp.get("delaySeconds") or 0)
+        if wake:
+            try:
+                due = datetime.fromisoformat(wake[0].replace("Z", "+00:00")).timestamp() + float(wake[1])
+            except (TypeError, ValueError):
+                due = 0
+            if due > time.time() - 600:
+                return "a /loop wake-up due"
+        if made > gone:
+            return "a scheduled /loop or cron job"
+    sess = _env_of(pid, "COVE_SESSION")
+    if sess:
+        try:
+            sys.path.insert(0, os.path.join(HERE, "mcp"))
+            import cove_mcp as cm
+            lin = cm.read_lineage()
+            live = [s for s, r in lin.items() if r.get("parent") == sess and not r.get("dead")
+                    and (r.get("host") or cm._pids_of_session(s)[0] is not None)]
+            if live:
+                return "%d live child termling(s), e.g. %s" % (len(live), live[0])
+        except Exception as ex:
+            return "lineage unreadable (%s); staying awake" % ex
+    return ""
+
+
 def claude_session(pid, min_idle):
-    try:
-        with open(os.path.expanduser("~/.claude/sessions/%d.json" % pid)) as f:
-            info = json.load(f)
-    except (OSError, ValueError):
+    # sessions/PID.json is in the config dir of the account it runs under
+    # (agent-profile), not always ~/.claude.
+    info = cove_profiles.claude_session_info(pid)
+    if not info:
         raise Skip("no Claude session file")
     if not info.get("sessionId") or info.get("kind", "interactive") != "interactive":
         raise Skip("not an interactive session")
     idle = time.time() - info.get("statusUpdatedAt", 0) / 1000
     if info.get("status") != "idle" or idle < min_idle:
         raise Skip("%s for %.1f h" % (info.get("status"), idle / 3600))
+    busy = pending_work(pid, info)
+    if busy:
+        raise Skip("idle at its prompt but still has work pending: %s" % busy)
+    try:   # it wakes on this account (or another with usage left)
+        cove_profiles.set_pref(info["sessionId"], info["profile"])
+    except OSError:
+        pass
     return info["sessionId"], idle
 
 

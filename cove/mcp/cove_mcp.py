@@ -9,7 +9,9 @@ board, and keep its OWN notes, todos, frames and arrows on the board.
 Orchestration: an agent may also spawn CHILD termlings (spawn), and those it
 owns (its descendants) it may drive: type into them (send), read their screen
 (read), wait for their turn to end (wait), move them between its frames
-(place) and close them (kill). A child reports back with report(). Lineage is
+(place) and close them (kill). For termlings it did NOT spawn it must ask:
+request_action puts one approval card in front of the user (cove_approve.py),
+and only the user's click there lets anything run. A child reports back with report(). Lineage is
 keyed on abduco sessions in ~/.local/state/cove/lineage.json, so it survives
 kitty and Godot restarts. Everything is keyed on
 the termling's abduco session ($COVE_SESSION, exported by cove-shell.sh), which
@@ -28,6 +30,7 @@ import cove_review
 import cove_resources
 import cove_find  # sibling module: semantic terminal resolver
 import cove_harness  # sibling module: look / lint / run (the spatial harness)
+import cove_approve  # sibling module: user approval to act on others' termlings
 
 DIR = os.environ.get("KITTY_COVE_DIR", "/tmp/cove")
 STATE = os.path.join(DIR, "state.json")
@@ -316,8 +319,25 @@ def require_child(ref):
         raise ValueError("no termling %r (by id, session or name)" % ref)
     sess = my_session()
     if not sess or not _is_descendant(t.get("session", ""), sess):
-        raise ValueError("termling %r isn't one you spawned; you can only drive your own children" % ref)
+        raise ValueError("termling %r isn't one you spawned; you can only drive your own children. "
+                         "To act on it anyway, call request_action(targets=[...], action=..., reason=...): "
+                         "the user approves or denies it in the Cove" % ref)
     return t
+
+
+def require_drivable(ref, kind):
+    """A termling this agent may `kind` (send / place) without asking: its own
+    descendant, or one the user granted it for a while via request_action.
+    Returns (termling, grant id or None)."""
+    t = _term(ref)
+    if t is None:
+        raise ValueError("no termling %r (by id, session or name)" % ref)
+    why = cove_approve.allowed(sys.modules[__name__], t, kind)
+    if why == "child":
+        return t, None
+    if why:
+        return t, why
+    return require_child(ref), None
 
 
 def _notify(t, state, summary=""):
@@ -537,6 +557,46 @@ def _kill_session(sess):
         except OSError:
             pass
     return True
+
+
+def _end_sessions(victims):
+    """End these termlings' sessions (remote ones on their host too), mark them
+    dead in lineage and clear the board of what belonged to them."""
+    lin = read_lineage()
+    arrows = []
+    for s in victims:
+        if (lin.get(s) or {}).get("host"):
+            # Closing the termling only detaches cove-remote; end the session.
+            try:
+                subprocess.run([os.path.join(HERE, "..", "bin", "cove-remote"), "kill",
+                                lin[s]["host"], s], capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _kill_session(s)
+        if s in lin:
+            lin[s]["dead"] = int(time.time())
+            for k in ("arrow", "frame"):
+                if lin[s].get(k):
+                    arrows.append(lin[s][k])
+    write_lineage(lin)
+    # Everything that belonged to the killed termlings goes: the arrow and
+    # frame we made for each (keyed by its owner's session: ours for the
+    # child, the child's for its own children), plus any arrow still tied to
+    # one of them. Only deleting ids with *our* prefix left the child's
+    # arrows to its children dangling on the board.
+    owners = tuple(s + "." for s in [my_session()] + victims if s)
+    gone = {"term:" + s for s in victims}
+    ids = [a for a in arrows if str(a).startswith(owners)]
+    for sh in read_board().get("shapes", []):
+        if sh.get("type") == "arrow" and (sh.get("bind_a") in gone or sh.get("bind_b") in gone):
+            ids.append(str(sh["id"]))
+    ids = sorted(set(ids))
+    if ids:
+        try:
+            send(CMDS, {"cmd": "board", "op": "delete", "ids": ids})
+        except ValueError:
+            pass
+    return victims
 
 
 # --- board geometry: where things are, and where there's room --------------------
@@ -843,6 +903,24 @@ TOOLS = [
     {"name": "kill",
      "description": "Close one of YOUR children: ends its shell and agent and removes its termling (and its descendants, and the arrows you drew to it).",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "request_action",
+     "description": "Ask the user to let you act on termlings you did NOT spawn (e.g. type `fg` into 14 stopped shells). One approval card shows in the Cove listing the targets, the exact action and your reason; the user approves or denies the batch, may untick termlings, and for send/place may let you keep doing that to those termlings for N minutes (then plain send/place work on them). Your own children and already-granted targets run without asking. Default is deny; nothing runs until the user decides; unanswered requests expire after 30 min. Blocks up to `wait` seconds (default 300), then returns status 'pending' with a request_id for request_status. Everything is logged.",
+     "inputSchema": {"type": "object", "properties": {
+         "targets": {"type": "array", "items": {"type": "string"}, "description": "termling ids, names or sessions"},
+         "action": {"type": "string", "enum": ["send", "kill", "place"]},
+         "reason": {"type": "string", "description": "why, in a sentence: the user reads it on the card"},
+         "text": {"type": "string", "description": "send: text to type"},
+         "enter": {"type": "boolean", "description": "send: press Enter after the text (default true)"},
+         "keys": {"type": "array", "items": {"type": "string"}, "description": "send: single keys first, e.g. ['ctrl+c']"},
+         "frame": {"type": "string", "description": "place: frame id or name"},
+         "pos": {"type": "array", "items": {"type": "number"}, "description": "place: [x, y]"},
+         "teleport": {"type": "boolean"},
+         "wait": {"type": "number", "description": "seconds to block for the decision (default 300; 0 = return pending at once)"}},
+         "required": ["targets", "action", "reason"]}},
+    {"name": "request_status",
+     "description": "Wait for (up to `wait` seconds, default 300) and return the outcome of one of your request_action approvals: pending, approved (with per-termling results and any grant), denied or expired.",
+     "inputSchema": {"type": "object", "properties": {
+         "request_id": {"type": "string"}, "wait": {"type": "number"}}, "required": ["request_id"]}},
     {"name": "delete_notes",
      "description": "Delete board shapes you own, by id.",
      "inputSchema": {"type": "object", "properties": {
@@ -899,7 +977,8 @@ def _child_view(sess, rec, terms_by_sess):
 # host too unless it asks for host "local".
 
 RELAYED = {"whoami", "children", "spawn", "send", "read", "wait", "kill", "place", "link", "screenshot",
-           "look", "lint", "run", "review_termlings", "close_termlings", "report"}
+           "look", "lint", "run", "review_termlings", "close_termlings", "report",
+           "request_action", "request_status"}
 
 
 def _relayed():
@@ -913,6 +992,8 @@ def relay(name, args):
         wait = min(float(args.get("timeout", 900)), 3600.0) + 120
     elif name in {"review_termlings", "close_termlings"}:
         wait = 900.0  # bounded Git/SSH probes and per-session archival on large boards
+    elif name in {"request_action", "request_status"}:
+        wait = min(float(args.get("wait", 300)), float(cove_approve.EXPIRE_S)) + 120
     elif name == "spawn":
         wait = 300.0   # waking a hibernated host, then settling claude
     else:
@@ -974,6 +1055,10 @@ def _call_tool(name, args):
         return cove_review.review(sys.modules[__name__], args)
     if name == "close_termlings":
         return cove_review.close(sys.modules[__name__], args["ids"])
+    if name == "request_action":
+        return cove_approve.request(sys.modules[__name__], args)
+    if name == "request_status":
+        return cove_approve.status(sys.modules[__name__], args)
     if name == "whoami":
         t = me()
         if not t:
@@ -1187,13 +1272,20 @@ def _call_tool(name, args):
                 if not r.get("dead") and _is_descendant(s, sess, lin)]
         return {"children": kids, "reports": _mail(sess)}
     if name == "send":
-        c = _reattached(require_child(args["to"]))
+        c, grant = require_drivable(args["to"], "send")
+        c = _reattached(c)
         for k in args.get("keys") or []:
             _kitten("send-key", "--match", "id:%d" % int(c["pane_id"]), str(k))
         text = str(args.get("text") or "")
         if text or not args.get("keys"):
             _type(c, text, bool(args.get("enter", True)))
-        _mark_sent(c["session"])
+        if grant:
+            # Not our child: leave its parent's wait() bookkeeping alone, and log it.
+            cove_approve.log("acted", requester=cove_approve._who(me()), target=c.get("session"),
+                             action={"kind": "send", "text": text, "keys": list(args.get("keys") or []),
+                                     "enter": bool(args.get("enter", True))}, allowed_by=grant)
+        else:
+            _mark_sent(c["session"])
         return {"ok": True, "to": c.get("session") or c["id"], "id": c["id"]}   # session first: ids change on kitty restarts
     if name == "read":
         c = _reattached(_term(args["id"]))
@@ -1265,7 +1357,11 @@ def _call_tool(name, args):
                         "still_running": [s for s in targets if s not in done]}
             time.sleep(1.0)
     if name == "place":
-        c = require_child(args["id"])
+        c, grant = require_drivable(args["id"], "place")
+        if grant:
+            cove_approve.log("acted", requester=cove_approve._who(me()), target=c.get("session"),
+                             action={"kind": "place", "frame": args.get("frame"), "pos": args.get("pos")},
+                             allowed_by=grant)
         cmd = {"cmd": "place", "id": c["id"], "teleport": bool(args.get("teleport", False))}
         if args.get("frame"):
             cmd["zone"] = _container_rect(str(args["frame"]))[0]
@@ -1276,39 +1372,7 @@ def _call_tool(name, args):
         c = require_child(args["id"])
         lin = read_lineage()
         victims = [c["session"]] + [s for s in lin if _is_descendant(s, c["session"], lin)]
-        arrows = []
-        for s in victims:
-            if (lin.get(s) or {}).get("host"):
-                # Closing the termling only detaches cove-remote; end the session.
-                try:
-                    subprocess.run([os.path.join(HERE, "..", "bin", "cove-remote"), "kill",
-                                    lin[s]["host"], s], capture_output=True, timeout=15)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            _kill_session(s)
-            if s in lin:
-                lin[s]["dead"] = int(time.time())
-                for k in ("arrow", "frame"):
-                    if lin[s].get(k):
-                        arrows.append(lin[s][k])
-        write_lineage(lin)
-        # Everything that belonged to the killed termlings goes: the arrow and
-        # frame we made for each (keyed by its owner's session: ours for the
-        # child, the child's for its own children), plus any arrow still tied to
-        # one of them. Only deleting ids with *our* prefix left the child's
-        # arrows to its children dangling on the board.
-        owners = tuple(s + "." for s in [my_session()] + victims)
-        gone = {"term:" + s for s in victims}
-        ids = [a for a in arrows if str(a).startswith(owners)]
-        for sh in read_board().get("shapes", []):
-            if sh.get("type") == "arrow" and (sh.get("bind_a") in gone or sh.get("bind_b") in gone):
-                ids.append(str(sh["id"]))
-        ids = sorted(set(ids))
-        if ids:
-            try:
-                send(CMDS, {"cmd": "board", "op": "delete", "ids": ids})
-            except ValueError:
-                pass
+        _end_sessions(victims)
         return {"ok": True, "killed": victims}
 
     if name == "look":
@@ -1384,5 +1448,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--call"]:
         run_relayed()
+    elif sys.argv[1:2] == ["--execute-approval"] and len(sys.argv) == 3:
+        # The Cove's approval card runs this right after the user decides.
+        print(json.dumps(cove_approve.execute(sys.modules[__name__], sys.argv[2])))
     else:
         main()

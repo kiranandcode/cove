@@ -359,7 +359,9 @@ func _update_nameplate() -> void:
 		_nameplate.text = "◈ %s%s  (%d×%d)" % [base, who, cols, rows]
 		_nameplate.add_theme_color_override("font_color", Color(0.66, 0.78, 1.0))
 	elif link_host != "":
-		var state := "" if link_up else (", " + (link_state if link_state != "" else "reconnecting"))
+		# "link": carried by the Cove link, mosshi (cove-link attach), not ssh
+		var state := (" ⇄ mosshi" if link_state == "link" else "") if link_up else (
+			", " + (link_state if link_state != "" else "reconnecting"))
 		_nameplate.text = "%s  @ %s%s  (%d×%d)" % [base, link_host, state, cols, rows]
 		_nameplate.add_theme_color_override("font_color",
 			LINK_COLOR.lightened(0.35) if link_up else LINK_DOWN_COLOR.lightened(0.2))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the Cove hooks for Claude Code and Codex on this machine. Idempotent.
 
-Copies cove-notify.sh / cove-activity.sh / cove-hello.sh into ~/.claude/hooks and
+Copies cove-notify.sh / cove-activity.sh / cove-hello.sh / cove-limit.sh into ~/.claude/hooks and
 registers them in ~/.claude/settings.json and ~/.codex/config.toml. Run it on
 every host that runs termlings (cove-remote hosts too): without the hooks an
 agent there that stops or asks permission never reaches the Cove's notify.jsonl.
@@ -17,12 +17,14 @@ HOOKS = os.path.join(HOME, ".claude", "hooks")
 NOTIFY = "$HOME/.claude/hooks/cove-notify.sh"
 ACTIVITY = "$HOME/.claude/hooks/cove-activity.sh"
 HELLO = "$HOME/.claude/hooks/cove-hello.sh"
+LIMIT = "$HOME/.claude/hooks/cove-limit.sh"
 
 CLAUDE = {
     "Stop": [NOTIFY, ACTIVITY + " idle"],
     "Notification": [NOTIFY, ACTIVITY + " idle"],
     "UserPromptSubmit": [ACTIVITY + " working"],
     "SessionStart": [HELLO],
+    "StopFailure": [LIMIT],   # usage limits: which account ran out (cove_profiles.py)
 }
 # Codex: a turn ending or an approval prompt pings the Cove.
 CODEX = {"Stop": [NOTIFY], "PermissionRequest": [NOTIFY]}
@@ -30,7 +32,7 @@ CODEX = {"Stop": [NOTIFY], "PermissionRequest": [NOTIFY]}
 
 def copy_scripts():
     os.makedirs(HOOKS, exist_ok=True)
-    for name in ("cove-notify.sh", "cove-activity.sh", "cove-hello.sh"):
+    for name in ("cove-notify.sh", "cove-activity.sh", "cove-hello.sh", "cove-limit.sh"):
         src = os.path.join(HERE, name)
         if not os.path.exists(src):
             continue

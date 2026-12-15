@@ -24,7 +24,8 @@ SH="${SHELL:-/bin/zsh}"
 if [ "$AGENT" = "claude" ] && [ -n "$SID" ] && command -v claude >/dev/null 2>&1; then
     # Resume the dragged conversation, then fall back to a login shell so the
     # termling stays alive once the session ends.
-    exec "$ABDUCO" -A "$sess" "$SH" -lc "claude --resume '$SID'; exec '$SH' -l"
+    # cove_profiles.py picks an agent-profile account with usage left.
+    exec "$ABDUCO" -A "$sess" "$SH" -lc "/usr/bin/python3 '$(dirname "$0")/cove_profiles.py' resume claude '$SID'; exec '$SH' -l"
 fi
 
 exec "$ABDUCO" -A "$sess" "$SH"

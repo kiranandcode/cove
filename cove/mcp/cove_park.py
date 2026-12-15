@@ -35,6 +35,9 @@ from pathlib import Path
 import cove_mcp
 import cove_review
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import cove_profiles   # noqa: E402  (unpark resumes Claude on an account with usage left)
+
 HERE = Path(cove_mcp.HERE)
 COVE = HERE.parent
 DIR = Path(cove_mcp.DIR)
@@ -169,7 +172,7 @@ def facts(t, lineage):
     cwd = (rec.get("cwd") if host else "") or t.get("cwd") or rec.get("cwd") or ""
     return {"session": sess, "pane_id": t.get("pane_id"), "name": t.get("name") or "",
             "title": t.get("title") or "", "host": host, "cwd": cwd,
-            "agent": agent, "agent_id": rec.get("id", ""), "busy": busy, "waiting": waiting,
+            "agent": agent, "agent_id": rec.get("id", ""), "profile": rec.get("profile", ""), "busy": busy, "waiting": waiting,
             "parent": (lineage.get(sess) or {}).get("parent", ""),
             "zone": t.get("zone") or "", "project": t.get("project") or "",
             "git": _git(cwd, host)}
@@ -287,13 +290,26 @@ def _haiku(prompt, max_tokens=700):
     else:
         env = {k: v for k, v in os.environ.items() if not k.startswith("COVE")}
         env["FAILURE_MODES_OFF"] = "1"
-        try:
-            import shutil
-            claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")   # GUI PATH lacks it
-            text = subprocess.run([claude, "-p", "--model", MODEL, "--setting-sources", "project",
-                                   "--strict-mcp-config", "--output-format", "text", prompt],
-                                  capture_output=True, text=True, timeout=120, cwd="/tmp", env=env).stdout
-        except (OSError, subprocess.SubprocessError):
+        import shutil
+        claude = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")   # GUI PATH lacks it
+        text, tried = "", set()
+        # On an account with usage left; one that answers "You've hit your
+        # weekly limit" is noted as out and the next one is tried.
+        while True:
+            profile, _ = cove_profiles.pick(cove_profiles.selected())
+            if profile in tried:
+                break
+            tried.add(profile)
+            try:
+                text = subprocess.run([claude, "-p", "--model", MODEL, "--setting-sources", "project",
+                                       "--strict-mcp-config", "--output-format", "text", prompt],
+                                      capture_output=True, text=True, timeout=120, cwd="/tmp",
+                                      env=cove_profiles.env_for(profile, env)).stdout
+            except (OSError, subprocess.SubprocessError):
+                text = ""
+            if not cove_profiles.LIMIT_RE.search(text[:300]):
+                break
+            cove_profiles.record_limit(profile, text.strip()[:300], source="cove_park")
             text = ""
     obj = cove_find._extract_json(text) if text else None
     return obj if isinstance(obj, dict) else None
@@ -449,7 +465,7 @@ def park(req):
         archived.append(str(target))
     block = {"version": 1, "parked_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
              "archive": str(root), "device": socket.gethostname(),
-             "termlings": [{k: f.get(k, "") for k in ("session", "name", "title", "host", "cwd", "agent", "agent_id", "zone", "parent")}
+             "termlings": [{k: f.get(k, "") for k in ("session", "name", "title", "host", "cwd", "agent", "agent_id", "profile", "zone", "parent")}
                            for f in fs]}
     parts = [req.get("note", "").strip()]
     if len(fs) > 1:
@@ -485,6 +501,9 @@ def _launch(r):
     cwd = r.get("cwd") or ""
     local_cwd = cwd if not r.get("host") and os.path.isdir(cwd) else os.path.expanduser("~")
     cmd = RESUME[r["agent"]].format(id=r["agent_id"]) if r.get("agent") in RESUME and r.get("agent_id") else ""
+    if cmd and r["agent"] == "claude" and not r.get("host"):
+        # Its account may have run out while it was parked: resume picks one with usage left.
+        cmd = cove_profiles.resume_cmd("claude", r["agent_id"], r.get("profile") or None)
     if r.get("host"):
         cmd = "%s attach --cwd %s %s%s" % (shlex.quote(str(COVE / "bin/cove-remote")), shlex.quote(cwd or "~"),
                                            shlex.quote(r["host"]), (" -- " + cmd) if cmd else "")

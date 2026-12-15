@@ -9,11 +9,13 @@ What does survive is on disk:
     so it says which termling it ran in, its cwd and its session id
   - agents/<cove-session>.json, written by hooks/cove-hello.sh from 2026-09-26 on
   - live.json: the abduco sessions alive at the last snapshot, and which ran an agent
-    (written every 30 s by `watch`, which run.sh/dev.sh start; stop.sh empties it)
+    (written every 30 s by `watch`, which run.sh/dev.sh/reload-kitty.sh start; stop.sh
+    empties it). An agent active after the snapshot (not /exit-ed, not killed) counts
+    as live too, so a stale snapshot doesn't drop newer agents.
 
 Relaunching a termling under its OLD abduco session name makes the Cove restore its
-name, position and frame by itself; typing `claude --resume <id>` there puts the
-agent back into the conversation it was in.
+name, position and frame by itself; typing `cove_profiles.py resume claude <id>` there (plain `claude --resume` on a
+remote host) puts the agent back into the conversation it was in.
 
   cove-recover.py list [--since HOURS] [--all]   what would come back
   cove-recover.py restore [--since HOURS] [--only cove-1,cove-2] [--dry-run] [--preboot]
@@ -25,6 +27,8 @@ import argparse, glob, json, os, re, shlex, subprocess, sys, time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cove_profiles   # noqa: E402  (resume on an account with usage left)
 STATE = os.path.expanduser("~/.local/state/cove")
 LAYOUT = os.path.expanduser("~/Library/Application Support/Godot/app_userdata/Cove/cove-layout.json")
 PROJECTS = os.path.expanduser("~/.claude/projects")
@@ -119,14 +123,18 @@ def manifest(since):
     lineage = _json(os.path.join(STATE, "lineage.json"), {})
     live = _json(LIVE, {})
     live_set = set(live.get("sessions", []))
+    snap = live.get("time", 0)
     rows = []
     for sess, a in found.items():
         lin = lineage.get(sess, {})
-        if sess in live_set and "agents" in live and not live["agents"].get(sess):
+        # Active after the snapshot: the snapshot is older than this agent (a stale
+        # live.json once left 2 days of agents behind, 2026-12-08), so trust the agent.
+        newer = bool(snap) and a.get("last", 0) > snap and not a.get("ended") and not lin.get("dead")
+        if sess in live_set and "agents" in live and not live["agents"].get(sess) and not newer:
             a = dict(a, agent="", id="")   # its agent had already exited: a shell comes back
         rows.append(dict(a, session=sess, name=layout.get(sess, {}).get("name") or lin.get("name") or "",
                          parent=lin.get("parent", ""), host=lin.get("host", ""),
-                         dead=bool(lin.get("dead")), live=sess in live_set))
+                         dead=bool(lin.get("dead")), live=sess in live_set or newer))
     # Termlings that were alive (per the snapshot) but ran no agent: bring back as shells.
     for sess in live_set - set(found):
         lin = lineage.get(sess, {})
@@ -204,7 +212,8 @@ def restore(rows, dry):
         cwd = r["cwd"] if r["cwd"] and os.path.isdir(r["cwd"]) else os.path.expanduser("~")
         cmd = ""
         if r["agent"] == "claude" and r["id"]:
-            cmd = "claude --resume %s" % r["id"]
+            # on an account with usage left; a remote host resumes as before
+            cmd = "claude --resume %s" % r["id"] if r["host"] else cove_profiles.resume_cmd("claude", r["id"])
         elif r["agent"] == "codex" and r["id"]:
             cmd = "codex resume %s" % r["id"]
         if r["session"] in asleep and not r["host"]:
@@ -347,6 +356,9 @@ def watch(restore_first, since):
         boot = _boot_time()
         rebooted = bool(live.get("boot") and boot and live["boot"] != boot)
         if was and (rebooted or not (was & now)):
+            if time.time() - live.get("time", 0) > 600:
+                print("cove-recover: warning: snapshot is %.1f h old (was the watcher down?); "
+                      "agents active since then come back too" % ((time.time() - live.get("time", 0)) / 3600), flush=True)
             print("cove-recover: %d termlings were alive at %s; restoring" % (
                 len(was), datetime.fromtimestamp(live.get("time", 0)).strftime("%m-%d %H:%M")), flush=True)
             rows, live = manifest(time.time() - since * 3600)
@@ -358,10 +370,19 @@ def watch(restore_first, since):
     misses = 0
     while misses < 6:
         time.sleep(30)
-        if snapshot():
+        try:
+            ok = snapshot()
+        except Exception:   # one bad snapshot must not end the watcher for good
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            continue
+        if ok:
             misses = 0
         elif not _kitty_up():
             misses += 1
+    print("cove-recover: watcher stopping at %s (no sessions and no kitty for 3 min)"
+          % datetime.now().strftime("%m-%d %H:%M"), flush=True)
 
 
 def main():
@@ -383,6 +404,9 @@ def main():
     if a.action == "watch":
         return watch(a.restore, max(a.since, 24 * 7))
     rows, live = manifest(time.time() - a.since * 3600)
+    if live.get("time") and time.time() - live["time"] > 600 and not live.get("stopped"):
+        print("warning: snapshot is %.1f h old (watcher down?); agents active since then count as live"
+              % ((time.time() - live["time"]) / 3600), file=sys.stderr)
     sel = pick(rows, live, a)
     if a.action == "list":
         if live.get("time"):

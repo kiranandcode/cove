@@ -28,6 +28,7 @@ var _report_worker_pid := -1
 var _next_report_poll_ms := 0
 var _termling_review: CanvasLayer
 var _park_dialog: CanvasLayer   # park a project in Tend / bring one back
+var _approval: CanvasLayer   # an agent asks to act on termlings it didn't spawn
 var _term_menu: PopupMenu       # right-click on a termling
 var _term_menu_id := -1
 
@@ -338,11 +339,20 @@ func _ready() -> void:
 	var park_root: Control = _park_dialog.ui_root()
 	park_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_ui_roots.append(park_root)
+	_approval = preload("res://scripts/ApprovalDialog.gd").new()
+	_approval.board = self
+	_approval.directory = DIR
+	add_child(_approval)
+	var approval_root: Control = _approval.ui_root()
+	approval_root.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_ui_roots.append(approval_root)
 	_term_menu = PopupMenu.new()
-	_term_menu.add_item("Rename…", 0)
-	_term_menu.add_item("Park in Tend…", 1)
 	_term_menu.id_pressed.connect(_term_menu_pick)
-	add_child(_term_menu)
+	_menu_layer().add_child(_term_menu)
+	var acct := PopupMenu.new()
+	acct.name = "account"
+	acct.id_pressed.connect(_term_account_pick)
+	_term_menu.add_child(acct)
 	_bd_apply_ui_scale()
 
 
@@ -1153,6 +1163,8 @@ func _input(event: InputEvent) -> void:
 	# live beside it: only the pointer over the dock, or keys while it has them, skip us.
 	if _termling_review != null and _termling_review.owns_event(event):
 		return
+	if _approval != null and _approval.owns_event(event):
+		return
 	if _park_dialog != null and _park_dialog.owns_event(event):
 		return
 	if _target_id != -1 and _target_input(event):
@@ -1379,6 +1391,8 @@ func _drag_bytes(t, cell: Vector2i, phase: int) -> PackedByteArray:
 func _unhandled_input(event: InputEvent) -> void:
 	if _termling_review != null and _termling_review.owns_event(event):
 		return
+	if _approval != null and _approval.owns_event(event):
+		return
 	if _park_dialog != null and _park_dialog.owns_event(event):
 		return
 	if event is InputEventMouseButton:
@@ -1420,9 +1434,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			if g != null and g.terminal.godot and g.term_id == _focused_id:
 				_page_click(g, wpos, 2)   # the focused Godot panel: the editor's context menu
 			elif g != null:
-				_term_menu_id = g.term_id
-				_term_menu.reset_size()
-				_term_menu.popup(Rect2i(Vector2i(event.position), Vector2i.ZERO))
+				_open_term_menu(g, event.position)
 			else:
 				_bd_context_menu(wpos, event.position)
 			return
@@ -2372,9 +2384,10 @@ func _scan_sessions(ptxt: String) -> Dictionary:
 			guard += 1
 			var cur: int = queue.pop_front()
 			var lc: String = str(cmd.get(cur, "")).to_lower()
-			if lc.contains("cove-remote attach"):
-				# The shell/agent runs on another Mac (cove-remote): its argv may
-				# name `claude`, but what really runs there is in its meta file.
+			if lc.contains("cove-remote attach") or lc.contains("cove-link attach"):
+				# The shell/agent runs on another Mac (cove-remote; on the Cove link
+				# it execs `cove-link attach`): its argv may name `claude`, but what
+				# really runs there is in its meta file.
 				remote_link = true
 				continue
 			if lc.contains("cove-wake.py"):
@@ -2462,7 +2475,8 @@ func _apply_remote_link(info: Dictionary, sess: String) -> void:
 	info["remote_up"] = bool(m.get("connected", false))
 	# a host with a wake command that's gone to sleep: typing wakes it
 	info["remote_state"] = "waking" if bool(m.get("waking", false)) else (
-		"asleep, type to wake" if bool(m.get("asleep", false)) else "")
+		"asleep, type to wake" if bool(m.get("asleep", false)) else (
+		"link" if str(m.get("carrier", "")) in ["mosshi", "link"] else ""))
 
 
 # The session name is the argv token like `cove-12345` on an abduco command line.
@@ -3116,6 +3130,9 @@ func _exec_command(c: Dictionary) -> String:
 		"report_ready":
 			_next_report_poll_ms = 0
 			_poll_reports()
+		"approval_open":
+			# Only shows the card: the decision is the user's click (ApprovalDialog.gd).
+			_approval.poke()
 		"review_open":
 			_termling_review.show_review(false)   # an agent opening it doesn't take the keyboard
 		"park_open":
@@ -3183,7 +3200,8 @@ func _exec_command(c: Dictionary) -> String:
 			_apply_spawn_places()
 		"place":
 			# Move a termling an agent spawned into a frame (or to a point). The MCP
-			# checks the caller spawned it; the user's own termlings never get this.
+			# checks the caller spawned it, or that the user approved it on the
+			# approval card (request_action); otherwise the user's termlings never get this.
 			var g := _find(int(c.get("id", -1)))
 			if g == null:
 				return "no such terminal"
@@ -3897,6 +3915,110 @@ func _build_rename_dialog() -> void:
 	ok.text = "Rename"
 	ok.pressed.connect(_apply_rename)
 	hb.add_child(ok)
+
+
+func _open_term_menu(g: Node2D, at: Vector2) -> void:
+	_term_menu_id = g.term_id
+	var m := _term_menu
+	m.clear()
+	m.add_item("Rename…", 0)
+	m.add_item("Park in Tend…", 1)
+	var acct := _term_account_menu(g)
+	if acct != null:
+		m.add_separator()
+		m.add_submenu_node_item("Claude account", acct)
+	_style_menu(m)
+	m.popup(Rect2i(Vector2i(at), Vector2i.ZERO))
+
+
+# Right-click ▸ Claude account: which agent-profile account this termling's
+# Claude runs on. Picking one restarts it there in place (cove_profiles.py
+# switch: only when idle, else it moves at its next resume); an asleep one
+# wakes on it. Accounts out of usage say until when.
+var _term_account := {}   # what the open submenu is about: session, pid, pane
+
+func _term_account_menu(g: Node2D) -> PopupMenu:
+	var sub: PopupMenu = _term_menu.get_node("account")
+	sub.clear()
+	var sess := str(_sessions.get(g.term_id, ""))
+	var info: Dictionary = _agents.get(g.terminal.pane_id, {})
+	var live := str(info.get("agent", "")) == "claude"
+	if sess == "" or not (live or bool(info.get("asleep", false))):
+		return null
+	var pid := int(info.get("pid", -1)) if live else -1
+	var out := []
+	OS.execute("/usr/bin/python3", [ProjectSettings.globalize_path("res://cove_profiles.py"),
+		"list", "--json", "--session", sess, "--pid", str(pid)], out)
+	var data = JSON.parse_string(str(out[0]) if out.size() > 0 else "")
+	if not (data is Dictionary) or str(data.get("claude_session", "")) == "":
+		return null
+	_term_account = {"session": sess, "pid": pid, "pane": int(g.terminal.pane_id)}
+	var i := 0
+	for r in data.get("profiles", []):
+		sub.add_radio_check_item(str(r.get("label", r.get("name", ""))), 300 + i)
+		sub.set_item_metadata(i, str(r.get("name", "")))
+		sub.set_item_checked(i, bool(r.get("current", false)))
+		sub.set_item_disabled(i, not bool(r.get("logged_in", false)))
+		i += 1
+	return sub
+
+
+func _term_account_pick(id: int) -> void:
+	var sub: PopupMenu = _term_menu.get_node("account")
+	var i := sub.get_item_index(id)
+	if i < 0 or _term_account.is_empty() or sub.is_item_checked(i):
+		return   # already on it
+	_create_process("/bin/sh", ["-c", "exec /usr/bin/python3 \"$0\" \"$@\" >>/tmp/cove-profiles.log 2>&1",
+		ProjectSettings.globalize_path("res://cove_profiles.py"), "switch", str(_term_account["session"]),
+		str(sub.get_item_metadata(i)), str(_term_account["pid"]), str(_term_account["pane"])])
+
+
+# Popup menus live on their own CanvasLayer: an embedded popup parented under
+# this Node2D is drawn through the board camera, so zoomed in on a termling it
+# came out giant and blurry. Layer >= 100, so _scale_ui_layers leaves it alone.
+var _menus: CanvasLayer
+
+func _menu_layer() -> CanvasLayer:
+	if _menus == null:
+		_menus = CanvasLayer.new()
+		_menus.name = "menus"
+		_menus.layer = 110
+		add_child(_menus)
+	return _menus
+
+
+# Popup menus don't follow the UI roots' scale (content_scale_factor is ignored
+# by embedded popups), so size their text and padding to _bd_ui_scale directly:
+# crisp at any scale, the same size as the rest of the chrome.
+func _style_menu(m: PopupMenu) -> void:
+	var s := _bd_ui_scale if _bd_ui_scale > 0.0 else 1.0
+	m.content_scale_factor = 1.0
+	m.add_theme_font_size_override("font_size", roundi(13.0 * s))
+	m.add_theme_font_size_override("font_separator_size", roundi(12.0 * s))
+	m.add_theme_constant_override("v_separation", roundi(6.0 * s))
+	m.add_theme_constant_override("h_separation", roundi(6.0 * s))
+	m.add_theme_constant_override("item_start_padding", roundi(8.0 * s))
+	m.add_theme_constant_override("item_end_padding", roundi(10.0 * s))
+	m.add_theme_constant_override("icon_max_width", roundi(14.0 * s))
+	var panel := StyleBoxFlat.new()
+	panel.bg_color = Color(0.12, 0.10, 0.09, 0.97)
+	panel.set_corner_radius_all(roundi(6.0 * s))
+	panel.set_border_width_all(1)
+	panel.border_color = Color(1, 1, 1, 0.12)
+	panel.set_content_margin_all(4.0 * s)
+	m.add_theme_stylebox_override("panel", panel)
+	var hover := StyleBoxFlat.new()
+	hover.bg_color = Color(0.45, 0.85, 1.0, 0.22)
+	hover.set_corner_radius_all(roundi(4.0 * s))
+	m.add_theme_stylebox_override("hover", hover)
+	var sep := StyleBoxLine.new()
+	sep.color = Color(1, 1, 1, 0.12)
+	sep.thickness = maxi(1, roundi(s * 0.5))
+	m.add_theme_stylebox_override("separator", sep)
+	for c in m.get_children():
+		if c is PopupMenu:
+			_style_menu(c)
+	m.reset_size()
 
 
 func _term_menu_pick(item: int) -> void:
@@ -8604,7 +8726,7 @@ func _bd_build_ui() -> void:
 
 	_bd_menu = PopupMenu.new()
 	_bd_menu.id_pressed.connect(_bd_menu_pick)
-	add_child(_bd_menu)
+	_menu_layer().add_child(_bd_menu)
 	get_viewport().size_changed.connect(_bd_apply_ui_scale)
 	_bd_apply_ui_scale()
 	_bd_ui_refresh()
@@ -8746,6 +8868,7 @@ func _bd_context_menu(p: Vector2, screen: Vector2) -> void:
 	m.add_item("Bigger toolbar   ⌘⌥=", 20)
 	m.add_item("Smaller toolbar   ⌘⌥-", 21)
 	_bd_menu_pos = p
+	_style_menu(m)
 	m.popup(Rect2i(Vector2i(screen), Vector2i.ZERO))
 	_bd_ui_refresh()
 
@@ -8818,7 +8941,6 @@ func _bd_arrange_menu() -> PopupMenu:
 			sub.add_item(BD_ARRANGE[i][1], 30 + i)
 		sub.id_pressed.connect(func(id): _bd_arrange(BD_ARRANGE[id - 30][2]))
 		_bd_menu.add_child(sub)
-	sub.content_scale_factor = _bd_ui_scale
 	return sub
 
 
@@ -8853,7 +8975,9 @@ func _bd_apply_ui_scale() -> void:
 	if _termling_review != null:
 		_termling_review.set_ui_scale(s)
 	if _bd_menu:
-		_bd_menu.content_scale_factor = s
+		_style_menu(_bd_menu)
+	if _term_menu:
+		_style_menu(_term_menu)
 
 
 # --- board: rotation ---------------------------------------------------------------
@@ -10640,7 +10764,6 @@ func _cal_list_menu(w: Dictionary) -> PopupMenu:
 		sub.id_pressed.connect(_cal_list_pick)
 		_bd_menu.add_child(sub)
 	sub.clear()
-	sub.content_scale_factor = _bd_ui_scale
 	var want := "events" if str(w["type"]) == "calendar" else "tasks"
 	var i := 0
 	for c in _cal_data.get("calendars", []):

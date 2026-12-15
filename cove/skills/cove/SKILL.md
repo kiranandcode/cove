@@ -142,6 +142,16 @@ frames → termlings → steer); `iterate-pr` is the PR version.
 - **`children`**: your descendants (alive, frame, last event) and reports.
 - **`place(id, frame? | pos?, teleport?)`** / **`kill(id)`**: move a child into
   a frame; close it (and its descendants and your arrow to it).
+- **`request_action(targets, action, reason, text?|keys?|frame?|pos?, wait?)`**:
+  act on termlings you did NOT spawn (`send`, `kill` or `place`), e.g. type `fg`
+  into 14 suspended shells. The user gets ONE approval card in the Cove with the
+  targets, the exact action and your `reason`; they approve or deny the batch,
+  can untick termlings, and for send/place may let you repeat it on those
+  termlings for 10/30/60 min (plain `send`/`place` then work on them). Your own
+  children run without asking. Nothing runs until they decide; unanswered
+  requests expire after 30 min. It blocks up to `wait` s (default 300), else
+  returns `pending` + `request_id`: **`request_status(request_id, wait?)`**
+  waits again. Ask once with all the targets; don't retry a denial.
 
 Laying out: **`add_frame(title, w, h, x?, y?, near?, inside?)`** draws a titled
 frame you own, in free space when you omit x/y (`inside` nests it in another

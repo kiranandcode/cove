@@ -29,8 +29,9 @@ stops them mid-turn.
 The block's fields are in the dashboard's `tend/docs/parked-projects.md`.
 
 Unpark relaunches each termling under its old session name. The Cove then
-restores its name, position and frame. Unpark types `claude --resume <id>`
-into it, through `cove-remote attach` on a remote host. Last, it sets the task
+restores its name, position and frame. Unpark types `cove_profiles.py resume claude <id>`
+into it, which resumes on an agent-profile account with usage left (plain
+`claude --resume <id>` through `cove-remote attach` on a remote host). Last, it sets the task
 active again.
 
 ## Why this shape

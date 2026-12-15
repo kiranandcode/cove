@@ -275,5 +275,12 @@ write_dev_env "$COVE_KITTY_PID"
 COVE_KITTEN="$KITTEN" COVE_KITTY_SOCKET="$SOCK" \
     nohup "$GODOT" --path "$APP" 9>&- >/tmp/cove-godot.log 2>&1 &
 STARTUP_COMPLETE=true
+# Make sure the 30 s live-termling snapshot runs (cove-recover.py). On 2026-12-08
+# it had been dead since Dec 6 (cause not logged), and a reboot restored from that
+# stale snapshot; this restarts it whenever kitty is. watch.lock keeps it to one.
+if [ -z "${COVE_NO_RECOVER:-}" ] && [ -f "$REPO/cove/cove-recover.py" ]; then
+    COVE_KITTY_SOCKET="$SOCK" nohup python3 "$REPO/cove/cove-recover.py" watch \
+        9>&- >>/tmp/cove-recover.log 2>&1 &
+fi
 exec 9>&-
 echo "warm reload done: kitty restarted (new code), ${#SESSIONS[@]} termling(s) reattached."

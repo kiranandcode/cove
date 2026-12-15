@@ -29,6 +29,18 @@ if ! /usr/bin/lockf -s -t 0 9; then
     exit 1
 fi
 
+# A socket older than this boot is dead, but the listing retries each dead one
+# for a second (abduco-socket-robust.patch); after a reboot that's ~1 s per
+# termling, minutes under login load, and the Cove looks like it never started.
+# The 60 s margin covers NTP stepping the clock (and boottime) forward at login.
+boot=$(sysctl -n kern.boottime 2>/dev/null | sed -E 's/^\{ sec = ([0-9]+),.*/\1/' || true)
+sockdir="${ABDUCO_SOCKET_DIR:-$HOME/.abduco}"   # as cove-watchdog.py reads it
+if [[ "$boot" =~ ^[0-9]+$ ]] && [ -d "$sockdir" ]; then
+    for _s in "$sockdir"/*; do
+        [ -S "$_s" ] && [ "$(stat -f %m "$_s" 2>/dev/null || echo "$boot")" -lt $((boot - 60)) ] && rm -f "$_s"
+    done
+fi
+
 # Check session discovery before stopping the running Cove.
 if ! session_listing=$("$ABDUCO" 2>/dev/null); then
     echo "failed to list abduco sessions" >&2

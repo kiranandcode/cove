@@ -14,7 +14,7 @@ and frame, and an agent keeps its children (lineage is keyed by session name):
 
   - plain shell at its prompt: `exit`, then restore (a shell comes back)
   - Claude Code that is idle (activity hook says idle for >= --idle seconds):
-    `/exit`, `exit`, then restore, which types `claude --resume <id>`
+    `/exit`, `exit`, then restore, which types `cove_profiles.py resume claude <id>`
   - a sleeping agent (cove-wake.py): stop the wake helper, `exit`, relaunch it asleep
   - a remote termling whose local attach client is gone: only with `refresh --remote`,
     which reattaches the remote session by name (`cove-remote attach HOST`, no command,
@@ -32,6 +32,8 @@ import argparse, json, os, re, signal, subprocess, sys, time
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cove_profiles   # noqa: E402  (resume on an account with usage left)
 STATE = os.path.expanduser("~/.local/state/cove")
 ACTIVITY = os.path.join(os.environ.get("KITTY_COVE_DIR", "/tmp/cove"), "activity")
 LOG = "/tmp/cove-refresh.log"
@@ -282,7 +284,7 @@ def refresh_one(sess, c, lineage, dry, reopen_windowless=False):
     cwd = (agent_record(sess).get("cwd") if c["action"] in ("claude", "asleep") else None) \
         or (cwd_of(c["job"]) if c.get("job") else None) or cwd_of(c["shell"])
     if c["action"] == "claude":
-        cmd = "claude --resume %s" % c["id"]
+        cmd = cove_profiles.resume_cmd("claude", c["id"])   # on an account with usage left
     elif c["action"] == "asleep":
         cmd = c["cmd"]
     elif c["action"] == "remote":

@@ -12,8 +12,10 @@ leaves a plain shell instead.
 """
 import fcntl, os, shutil, signal, sys, termios, time, tty
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 RESUME = {
-    "claude": ["claude", "--resume"],
+    # On an account with usage left (cove_profiles.py), not always the default one.
+    "claude": [sys.executable, os.path.join(HERE, "cove_profiles.py"), "resume", "claude"],
     "codex": ["codex", "resume"],
     "opencode": ["opencode", "--session"],
 }
@@ -79,7 +81,8 @@ def main():
         except OSError:
             pass
     if b"\x03" in data:
-        sys.stdout.write("\033[2m%s was asleep; resume it with: %s\033[0m\r\n" % (agent, " ".join(cmd)))
+        hint = " ".join(cmd[1:] if agent == "claude" else cmd)
+        sys.stdout.write("\033[2m%s was asleep; resume it with: %s\033[0m\r\n" % (agent, hint))
         return 130
     sys.stdout.write("\033[2m⏳ waking %s…\033[0m\r\n" % agent)
     sys.stdout.flush()
