@@ -42,6 +42,13 @@ var _sel := 0
 var _done_ms := 0
 var _poll_pid := -1
 var _next_poll_ms := 0
+# Drafting, parking and unparking run behind a chip in the corner, so the board
+# stays usable; the chip says what's happening and a click opens the panel.
+var _chip: Button
+var _chip_until := 0       # a result chip hides itself at this tick (0: stays)
+var _bg := false           # the panel is hidden while its work runs
+var _draft_chip_text := ""
+const RESULT_MS := 7000
 
 
 func _ready() -> void:
@@ -71,6 +78,23 @@ func _ready() -> void:
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.custom_minimum_size.x = 600
 	vb.add_child(_hint)
+	_chip = Button.new()
+	_chip.visible = false
+	_chip.focus_mode = Control.FOCUS_NONE
+	_chip.add_theme_font_size_override("font_size", 13)
+	_chip.add_theme_stylebox_override("normal", _box(C_BG, 10, 14, 8))
+	_chip.add_theme_stylebox_override("hover", _box(C_FIELD, 10, 14, 8))
+	_chip.add_theme_stylebox_override("pressed", _box(C_FIELD, 10, 14, 8))
+	_chip.anchor_left = 1.0
+	_chip.anchor_right = 1.0
+	_chip.anchor_top = 1.0
+	_chip.anchor_bottom = 1.0
+	_chip.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_chip.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_chip.offset_right = -18
+	_chip.offset_bottom = -18
+	_chip.pressed.connect(_reveal)
+	_root.add_child(_chip)
 
 
 func ui_root() -> Control:
@@ -83,7 +107,44 @@ func is_open() -> bool:
 
 # While open the panel is modal: Cove leaves every key and pointer event alone.
 func owns_event(event: InputEvent) -> bool:
-	return is_open() and (event is InputEventKey or event is InputEventMouse or event is InputEventGesture)
+	if is_open():
+		return event is InputEventKey or event is InputEventMouse or event is InputEventGesture
+	# hidden: only a click on the chip is ours
+	return _chip != null and _chip.visible and event is InputEventMouse \
+		and _chip.get_global_rect().has_point(event.position)
+
+
+func busy() -> bool:
+	return _pid > 0 and OS.is_process_running(_pid)
+
+
+# --- background chip -------------------------------------------------------------
+
+func _set_chip(text: String, color: Color, for_ms := 0) -> void:
+	_chip.text = text
+	_chip.add_theme_color_override("font_color", color)
+	_chip.add_theme_color_override("font_hover_color", color)
+	_chip.reset_size()
+	_chip.visible = true
+	_chip_until = Time.get_ticks_msec() + for_ms if for_ms > 0 else 0
+
+
+# Hide the panel and let the work go on; the chip shows progress.
+func _to_background(text: String) -> void:
+	_bg = true
+	_panel.visible = false
+	_set_chip(text + "  · click to look", C_MUTED)
+
+
+func _reveal() -> void:
+	_chip.visible = false
+	_chip_until = 0
+	if _stage == "":
+		return
+	_bg = false
+	_panel.visible = true
+	if _stage == "confirm" and is_instance_valid(_title_edit):
+		_title_edit.grab_focus()
 
 
 # --- widgets -------------------------------------------------------------------
@@ -157,7 +218,10 @@ func close() -> void:
 		OS.kill(_pid)
 	_pid = -1
 	_stage = ""
+	_bg = false
 	_panel.visible = false
+	if _chip_until == 0:
+		_chip.visible = false   # a progress chip goes; a result chip stays its time
 	_clear()
 
 
@@ -202,10 +266,36 @@ func _process(_delta: float) -> void:
 			_poll_pid = _worker(["poll"], directory + "/park-poll.json")
 	if _stage == "done" and now >= _done_ms:
 		close()
+	if _chip_until > 0 and now >= _chip_until:
+		_chip.visible = false
+		_chip_until = 0
 	if _pid <= 0 or OS.is_process_running(_pid):
 		return
 	_pid = -1
-	var res := _read(_out)
+	var was_bg := _bg
+	_on_result(_read(_out))
+	if was_bg:
+		_settle_background()
+
+
+# Work that ran hidden finished: say so on the chip, keep the panel hidden.
+func _settle_background() -> void:
+	match _stage:
+		"confirm":
+			_panel.visible = false
+			_set_chip("📦 resume note for “%s” is ready · click to review and park" % _draft.get("title", ""), C_ACCENT)
+		"done":
+			var msg := ""
+			if _body.get_child_count() > 0 and _body.get_child(0) is Label:
+				msg = (_body.get_child(0) as Label).text
+			close()
+			_set_chip("✓ " + msg, C_TEXT, RESULT_MS)
+		"error":
+			_panel.visible = false
+			_set_chip("⚠ park failed · click for details", C_WARN)
+
+
+func _on_result(res: Dictionary) -> void:
 	if res.is_empty() or res.get("ok", true) == false:
 		_fail(str(res.get("error", "cove_park.py exited without a result (see %s/park-worker.log)" % directory)))
 		return
@@ -262,6 +352,9 @@ func _finish(msg: String) -> void:
 
 func open_park(session: String, with_sessions: Array = []) -> void:
 	if session == "":
+		return
+	if _bg and _stage in ["drafting", "confirm", "parking", "unparking"]:
+		_reveal()   # one at a time: finish (or stop) the one in hand first
 		return
 	_anchor = session
 	_clear()
@@ -352,9 +445,13 @@ func _draft_selected() -> void:
 	_stage = "drafting"
 	_clear()
 	_body.add_child(_label("Asking %d termling%s for a resume note…" % [sessions.size(), "" if sessions.size() == 1 else "s"], 14, C_TEXT))
-	_hint.text = "An idle agent gets up to 2½ minutes to answer. Nothing is closed yet; Esc stops here."
+	_hint.text = "An idle agent gets up to 2½ minutes to answer; this runs in the background. Nothing is closed yet."
+	_buttons([_button("Stop", false, close),
+		_button("Hide", true, func(): _to_background(_draft_chip_text))])
 	var base := _tmp("draft")
-	_start(["draft", base] + sessions, base + ".result.json")
+	if _start(["draft", base] + sessions, base + ".result.json"):
+		_draft_chip_text = "📦 asking %d termling%s for a resume note…" % [sessions.size(), "" if sessions.size() == 1 else "s"]
+		_to_background(_draft_chip_text)
 
 
 # --- park: confirm the note ----------------------------------------------------------
@@ -397,8 +494,9 @@ func _show_confirm(res: Dictionary) -> void:
 	_next_edit.text_changed.connect(func(_t): _park_btn.disabled = _next_edit.text.strip_edges() == "")
 	_park_btn.disabled = _next_edit.text.strip_edges() == ""
 	_hint.text = "⌘↩ parks. Tend gets the note, every termling's own note and how to resume it (someday · parked, review in 2 weeks). Scrollback is archived in ~/.cove/parked."
-	_title_edit.grab_focus()
 	_title_edit.caret_column = _title_edit.text.length()
+	if not _bg:   # hidden, it must not take the keyboard; _reveal focuses it
+		_title_edit.grab_focus()
 
 
 func _park() -> void:
@@ -421,12 +519,16 @@ func _park() -> void:
 	_clear()
 	_body.add_child(_label("Archiving, recording in Tend, closing…", 14, C_TEXT))
 	_hint.text = "Esc hides this; it keeps going and shows the result when done."
-	_start(["park", base], base + ".result.json")
+	if _start(["park", base], base + ".result.json"):
+		_to_background("📦 parking “%s”…" % req.title)
 
 
 # --- unpark ----------------------------------------------------------------------
 
 func open_unpark(query := "") -> void:
+	if _bg and _stage in ["drafting", "confirm", "parking", "unparking"]:
+		_reveal()
+		return
 	_list_query = query.strip_edges().to_lower()
 	_sel = 0
 	_clear()
@@ -485,7 +587,8 @@ func _unpark_selected() -> void:
 	_clear()
 	_body.add_child(_label("Bringing back “%s”…" % p.get("title", ""), 14, C_TEXT))
 	_hint.text = "Esc hides this; it keeps going and shows the result when done."
-	_start(["unpark", str(p.task_id)], _tmp("unpark"))
+	if _start(["unpark", str(p.task_id)], _tmp("unpark")):
+		_to_background("📦 bringing back “%s”…" % p.get("title", ""))
 
 
 # --- keys ------------------------------------------------------------------------
@@ -496,8 +599,10 @@ func _input(event: InputEvent) -> void:
 	var k: int = event.keycode
 	var handled := true
 	if k == KEY_ESCAPE:
-		if _stage in ["parking", "unparking"]:
-			_panel.visible = false   # hide; the work finishes and the result reappears
+		if _stage == "drafting":
+			_to_background(_draft_chip_text)
+		elif _stage in ["parking", "unparking"]:
+			_to_background(_chip.text.trim_suffix("  · click to look") if _chip.text != "" else "📦 working…")
 		else:
 			close()
 	elif _stage == "confirm" and k in [KEY_ENTER, KEY_KP_ENTER] and (event.meta_pressed or event.ctrl_pressed):
