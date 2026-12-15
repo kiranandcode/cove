@@ -1,0 +1,17 @@
+config_version=5
+
+[application]
+config/name="Hyperdrive"
+run/main_scene="res://hyperdrive.tscn"
+config/features=PackedStringArray("4.6")
+
+[display]
+window/size/viewport_width=1500
+window/size/viewport_height=920
+window/size/borderless=true
+window/size/transparent=true
+window/size/always_on_top=true
+window/per_pixel_transparency/allowed=true
+
+[rendering]
+viewport/transparent_background=true
