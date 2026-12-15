@@ -185,6 +185,23 @@ class MedicScreens(Medic):
         self.assertEqual(cp.medic_plan([("cove-1", 10, 5)]), [])
         self.assertNotIn("basis", cp.limits())
 
+    def test_long_moved_agent_showing_its_old_limit_line_stays(self):
+        # 2026-12-15: the medic moved a session default -> basis; 12 min later
+        # (past MOVE_QUIET_S) the idle screen still ended on default's limit
+        # line and the medic filed it under basis, marking basis out for days.
+        now = time.time()
+        self.session("basis", 10, "s1", "idle", now - 700)
+        self.screens[5] = screen("stuck-local.txt")
+        lim = cp.screen_limit(self.screens[5])
+        with open(cp.LIMITS, "a") as f:
+            f.write(json.dumps({"profile": "default", "session": "s1", "source": "hook",
+                                "at": now - 720, "text": lim}) + "\n")
+        os.makedirs(os.path.dirname(cp.MOVES), exist_ok=True)
+        with open(cp.MOVES, "w") as f:
+            json.dump({"cove-1": now - 700}, f)
+        self.assertEqual(cp.medic_plan([("cove-1", 10, 5)]), [])
+        self.assertNotIn("basis", cp.limits())
+
     def test_just_moved_agent_at_the_limit_dialog_moves_on(self):
         cp.names = lambda: ["default", "basis", "leannyc", "kirang01"]
         os.makedirs(os.path.join(self.tmp, "kirang01", "sessions"), exist_ok=True)

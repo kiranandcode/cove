@@ -545,6 +545,34 @@ def last_limit(sid):
     return best
 
 
+def old_account_limit(sid, cur, text, at):
+    """True if `text`, a limit line on this conversation's screen, is one it hit
+    on another account before it moved to `cur`: a limit for this conversation
+    is on record under another account with the same reset time. A resumed
+    Claude redraws its history, and an idle one keeps showing that old line
+    long after MOVE_QUIET_S."""
+    until = parse_reset(text, at)
+    if not until:
+        return False
+    try:
+        with open(LIMITS) as f:
+            lines = f.readlines()[-800:]
+    except OSError:
+        return False
+    for line in lines:
+        if sid not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("session") != sid or (r.get("profile") or "default") == cur or r.get("clear"):
+            continue
+        if parse_reset(r.get("text", ""), float(r.get("at") or 0)) == until:
+            return True
+    return False
+
+
 # --- medic: agents stuck on a usage limit, local or on a cove-remote host -----------
 
 KITTEN_SOCK = None
@@ -834,6 +862,9 @@ def medic_plan(agents, skipped=None):
             cur = info["profile"]
             rec = last_limit(sid)
             hit, text = float(rec.get("at") or 0), rec.get("text", "")
+            if lim and not screen_dialog(lines) and old_account_limit(sid, cur, lim, now):
+                skip(sess, "its limit line is from the account it moved off")
+                continue
             if lim:
                 hit, text = now, lim
             elif not hit or info.get("statusUpdatedAt", 0) / 1000.0 > hit + 2 or now - hit > 6 * 3600 \
