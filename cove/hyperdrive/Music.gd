@@ -207,6 +207,16 @@ func _clock() -> float:
 	return fposmod((_now() - t0) * _speed(), LOOP)
 
 
+func groove() -> Dictionary:
+	# Where the beat is, for the games: phase within the current 8th note (0..1,
+	# as heard) and the 8th's length in wall seconds. Empty while silent.
+	if not (ready_ok and enabled):
+		return {}
+	var e := BEAT / 2.0
+	var heard := _clock()
+	return {"phase": fposmod(heard, e) / e, "len": e / _speed(), "beats": heard / BEAT}
+
+
 func key() -> void:
 	last_key = _now()
 	if not (ready_ok and enabled):

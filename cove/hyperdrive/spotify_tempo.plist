@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.cove.hyperdrive.spotify-tempo</string>
+<key>CFBundleName</key><string>Hyperdrive BPM</string>
+<key>NSAudioCaptureUsageDescription</key><string>Measure Spotify tempo and pulse local playback as you type in Hyperdrive Match mode.</string>
+</dict></plist>

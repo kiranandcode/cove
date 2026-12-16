@@ -32,11 +32,15 @@ import time
 import traceback
 import urllib.request
 import uuid
+from pathlib import Path
+
+from spotify import Spotify
 
 DIR = os.environ.get("HYPERDRIVE_DIR", "/tmp/cove/hyperdrive")
 INBOX = os.path.join(DIR, "inbox")
 STATE = os.path.join(DIR, "state.json")
 LOG = os.path.join(DIR, "hyperdrived.log")
+spotify = Spotify(Path(DIR) / "spotify-control.json")
 CWD = os.path.expanduser(os.environ.get("HYPERDRIVE_CWD", "~/Documents/code"))
 MAX_RUNNING = int(os.environ.get("HYPERDRIVE_MAX", "6"))
 AGENT = os.path.expanduser("~/.local/bin/agent-profile")
@@ -84,7 +88,7 @@ def save():
     with lock:
         data = json.dumps({"t": time.time(), "jobs": sorted(jobs.values(), key=lambda j: j["created"]),
                            "pending": pending, "running": running, "max": MAX_RUNNING, "alert": alert,
-                           "agents": agents, "voice": voice})
+                           "agents": agents, "voice": voice, "spotify": spotify.status})
     with save_lock:
         fd, tmp = tempfile.mkstemp(dir=DIR, prefix=".state-")
         with os.fdopen(fd, "w") as f:
@@ -1016,23 +1020,30 @@ def main():
         log("state.json unreadable; kept it as .bad and started empty")
     log("hyperdrived up, cwd", CWD)
     threading.Thread(target=watch_cove, daemon=True).start()
+    music_worker = threading.Thread(target=spotify.run, daemon=True)
+    music_worker.start()
     beat = 0.0
     me = os.path.abspath(__file__)
-    born = os.path.getmtime(me)
+    watched = [Path(me), Path(me).with_name("spotify.py")]
+    born = [p.stat().st_mtime_ns for p in watched]
     while True:
         try:
-            if os.path.getmtime(me) != born:
+            modified = [p.stat().st_mtime_ns for p in watched]
+            if modified != born:
                 with lock:
                     busy = running or voice["on"] or any(j.get("worker") for j in jobs.values()) or \
                         any(x.get("status") == "decoding" for x in pending)
                 if not busy:
                     try:
-                        compile(open(me).read(), me, "exec")
+                        for p in watched:
+                            compile(p.read_text(), str(p), "exec")
                     except SyntaxError as e:
                         log("not reloading, syntax error:", e)
-                        born = os.path.getmtime(me)
+                        born = modified
                         continue
                     log("hyperdrived.py changed: reloading")
+                    spotify.stopping.set()
+                    music_worker.join()
                     save()
                     os.execv(sys.executable, [sys.executable, me])
             if time.time() - beat > 1.0:  # heartbeat: the window starts us if this goes stale

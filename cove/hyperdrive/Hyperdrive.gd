@@ -35,6 +35,25 @@ var line_target := ""          #   click or ⌘J mid-line can't redirect it
 var ready_at := {}             # pid -> when its card became ready (no blind double-⏎)
 var music: Node               # Music.gd: typing-driven layered loops (⌘M)
 var music_on := false
+var spotify_mode := "learn" if OS.get_name() == "macOS" else "off"
+var spotify_status := "starting"
+var spotify_t := 0.0
+var spotify_pulse := 0.0
+var spotify_shape := 0
+var spotify_hit := ""
+var spotify_hit_at := 0.0
+var visual_socket := PacketPeerUDP.new()
+var visual_rx_at := -10.0
+var visual_events := 0
+var visual_lag_ms := 0.0
+var visual_queue: Array[Dictionary] = []
+var song_pulse := 0.0
+var song_beat_at := 0.0
+var song_beat_len := 0.0
+var song_beat_index := 0
+var dance_beats := -1.0  # beat position in the audible song, sampled once per frame
+var input_shake := 0.0
+const SPOTIFY_CONTROL := DIR + "/spotify-control.json"
 var logo_tex: Texture2D        # logo C's chevrons, drawn beside the wordmark
 var voice: Dictionary = {}     # from the daemon: on, live, finals, err, mic
 var voice_seen := {}           # phrase ids already used
@@ -55,6 +74,8 @@ var answer_rect := Rect2()
 const CARDS_SHOWN := 3        # cards under the pinned top one             # bumps each time a line is sent or cleared
 var voice_want := false       # ⌘D: at home through the voice-training helper, away by dictation
 var voice_home: Node          # Voice.gd
+var games: Node2D             # Games.gd: floating games your typing plays (⌘G)
+var games_mode := "all"
 var sampling := true          # ⌘⇧M: your passing takes as grains in the music
 var images: Array[String] = []  # pasted images waiting to go with the next line
 var times: Array[float] = []
@@ -105,7 +126,7 @@ var demo_keep: Array = ["", 0]             # touch DIR/demo to fake a typing bur
 
 
 func _ready() -> void:
-	Engine.max_fps = 40
+	Engine.max_fps = 60
 	var z := 1.5
 	if FileAccess.file_exists(ZOOM_FILE):
 		z = float(FileAccess.get_file_as_string(ZOOM_FILE))
@@ -142,6 +163,11 @@ func _ready() -> void:
 		music = ms.new()
 		add_child(music)
 		music.setup(DIR + "/music", ProjectSettings.globalize_path("res://"), music_on)
+	var gs = load("res://Games.gd")  # a broken Games.gd leaves the games out, not the window
+	if gs is GDScript and gs.can_instantiate():
+		games = gs.new()
+		add_child(games)
+		games.setup(self, games_mode)
 	var vs = load("res://Voice.gd")
 	if vs is GDScript and vs.can_instantiate():
 		voice_home = vs.new()
@@ -153,6 +179,8 @@ func _ready() -> void:
 	var limg := Image.load_from_file(ProjectSettings.globalize_path("res://mark.png"))
 	if limg:
 		logo_tex = ImageTexture.create_from_image(limg)
+	visual_socket.bind(0, "127.0.0.1")
+	_spotify_control()
 	_poll()
 	_ensure_daemon()
 	get_tree().create_timer(2.5).timeout.connect(_shot)
@@ -216,6 +244,7 @@ func _poll() -> void:
 	max_running = int(s.get("max", 8))
 	alert = str(s.get("alert", ""))
 	agents = s.get("agents", [])
+	spotify_status = str(s.get("spotify", "starting"))
 	voice = s.get("voice", {})
 	for f in voice.get("finals", []):
 		if not voice_seen.has(f.id):
@@ -295,12 +324,12 @@ func _show_answer() -> void:
 	if answer.text != t:
 		var sb := answer.get_v_scroll_bar()
 		var keep := sb.value
-		var at_end: bool = sb.value >= sb.max_value - answer.size.y - 4
 		answer.parse_bbcode(t)
 		if reading:
 			sb.value = keep  # the reader glides to the eye-line from here
-		elif at_end:
-			answer.scroll_to_line(answer.get_line_count())
+		elif _now() >= rd_hold_until:
+			sb.value = keep
+			follow_end = true  # new text: glide down to it, unless you just scrolled
 
 
 var _re_bold := RegEx.create_from_string("\\*\\*(.+?)\\*\\*")
@@ -389,6 +418,8 @@ func _type(ch: String) -> void:
 	key_t = _now()
 	if music:
 		music.key()
+	if games:
+		games.key(ch)  # it only watches: the line below is unchanged by it
 	input = input.substr(0, cur) + ch + input.substr(cur)
 	cur += ch.length()
 	total += 1
@@ -398,24 +429,36 @@ func _type(ch: String) -> void:
 	last_key = _now()
 	var was := energy
 	energy = min(energy + 0.45, 45.0)
-	if was < 10.0 and energy >= 10.0:
+	var surge := was < 10.0 and energy >= 10.0
+	var synced := _audio_visuals_live()
+	if surge:
 		_pop("MACH 1 💥", 64)
-		_boom()
+		if not synced:
+			_boom()
 	var r := _heat()
-	ripples.append({"pos": caret, "t": 0.0, "hue": hue})
-	for i in 3 + min(r, 12):
-		if sparks.size() < 500:
-			sparks.append({"p": caret, "v": Vector2(randf_range(-260, 260), randf_range(-420, -60)) * (1.0 + r * 0.08),
-				"t": 0.0, "h": fmod(hue + randf() * 0.2, 1.0)})
-	shake = min(shake + 0.6 + r * 0.35, 16.0)
-	if randf() < clamp(r / 14.0, 0.06, 0.7):
+	input_shake = 16.0 if surge else minf(input_shake + 0.6 + r * 0.35, 16.0)
+	if not synced:
+		_key_sparks(r, 0.0)
+		shake = input_shake
+	if spotify_mode == "match":
+		_spotify_pulse(ceili(input_shake), "fill" if surge or streak % 25 == 0 else "")
+	if dance_beats < 0 and randf() < clamp(r / 14.0, 0.06, 0.7):
 		_spawn_shog(false)
 	if streak > 0 and streak % 25 == 0:
 		var words := ["HYPER", "FASTER", "ZOOM", "GO GO GO", "UNHINGED", "WARP", "MORE", "SHOGGOTH SURGE"]
 		_pop("×%d %s" % [streak, words[randi() % words.size()]], 40 + min(streak / 25, 6) * 8)
-		flash = 1.0
-		for i in 4 + min(streak / 25, 8):
-			_spawn_shog(i == 0)
+		if not synced:
+			flash = 1.0
+			for i in 4 + min(streak / 25, 8):
+				_spawn_shog(i == 0)
+
+
+func _key_sparks(r: int, age: float) -> void:
+	ripples.append({"pos": caret, "t": age, "hue": hue})
+	for i in 3 + mini(r, 12):
+		if sparks.size() < 500:
+			sparks.append({"p": caret, "v": Vector2(randf_range(-260, 260), randf_range(-420, -60)) * (1.0 + r * 0.08),
+				"t": age, "h": fmod(hue + randf() * 0.2, 1.0)})
 
 
 func _pop(text: String, size: int) -> void:
@@ -464,6 +507,8 @@ func _next_new() -> void:
 
 
 func _unhandled_input(e: InputEvent) -> void:
+	if e is InputEventKey and e.pressed and not e.echo and games:
+		games.tap()  # every key taps the beat lane (Tab, Enter, anything); it only watches
 	if e is InputEventKey and e.pressed:
 		var k: Key = e.keycode
 		if picker_on:
@@ -499,7 +544,15 @@ func _unhandled_input(e: InputEvent) -> void:
 				KEY_0: _zoom(0.0)
 				KEY_BRACKETRIGHT: _move_screen(1)
 				KEY_BRACKETLEFT: _move_screen(-1)
+				KEY_S when e.shift_pressed:
+					if not e.echo:
+						_cycle_spotify()
 				KEY_S: _shot()
+				KEY_G:
+					if games and not e.echo:
+						games_mode = games.cycle()
+						_pop("games: " + games_mode, 36)
+						_save_window(true)
 				KEY_J: _next_new()
 				KEY_SLASH: help_on = not help_on
 				KEY_M when e.shift_pressed:
@@ -508,6 +561,9 @@ func _unhandled_input(e: InputEvent) -> void:
 						music.sampling = sampling
 					_pop("♪ your voice in the track" if sampling else "♪ no voice samples", 40)
 				KEY_M:
+					if spotify_mode == "match":
+						spotify_mode = "learn"
+						_spotify_control()
 					music_on = not music_on
 					if music:
 						music.set_enabled(music_on)
@@ -562,7 +618,8 @@ func _unhandled_input(e: InputEvent) -> void:
 					_send({"kind": "intent", "text": input.strip_edges(), "images": images.duplicate(),
 						"target": _target() if _target() != "" else null, "home": home if home != "" else null})
 					energy = min(energy + 6.0, 45.0)
-					_boom()
+					if not _audio_visuals_live():
+						_boom()
 					_pop(["SENT", "LAUNCHED", "GONE", "WHOOSH", "NEXT!"][randi() % 5], 54)
 					_set_input("")
 					images.clear()
@@ -795,8 +852,12 @@ func _verdict(good: bool) -> void:
 
 func _burst() -> void:
 	send_t = _now()
+	if spotify_mode == "match":
+		_spotify_pulse(21, "kick")
 	if music:  # every send (⏎, ⌘⏎, run-when-ready, voice) is a drop
 		music.drop()
+	if _audio_visuals_live():
+		return
 	var c := get_viewport_rect().size * Vector2(0.3, 0.6)
 	if selected != "" and bubble_pos.has(selected):
 		c = bubble_pos[selected]
@@ -845,7 +906,141 @@ func _shot() -> void:
 		img.save_png(SHOT)
 
 
+func _spotify_pulse(shape: int, hit: String) -> void:
+	spotify_shape = shape
+	spotify_pulse = Time.get_unix_time_from_system()
+	if hit != "":
+		spotify_hit = hit
+		spotify_hit_at = spotify_pulse
+	_spotify_control()
+
+
+func _spotify_control() -> void:
+	if spotify_mode == "off":
+		if FileAccess.file_exists(SPOTIFY_CONTROL):
+			DirAccess.remove_absolute(SPOTIFY_CONTROL)
+		return
+	var tmp := SPOTIFY_CONTROL + ".part"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify({"mode": spotify_mode, "keys": total, "at": Time.get_unix_time_from_system(),
+			"visual_events": visual_events, "visual_lag_ms": visual_lag_ms,
+			"visual_port": visual_socket.get_local_port() if visual_socket.is_bound() else 0,
+			"pulse": spotify_pulse, "shape": spotify_shape, "hit": spotify_hit, "hit_at": spotify_hit_at}))
+		f.close()
+		DirAccess.rename_absolute(tmp, SPOTIFY_CONTROL)
+
+
+func _cycle_spotify() -> void:
+	if OS.get_name() != "macOS":
+		_pop("Spotify needs macOS", 40)
+		return
+	match spotify_mode:
+		"off": spotify_mode = "learn"
+		"learn":
+			spotify_mode = "match"
+			music_on = false
+			if music:
+				music.set_enabled(false)
+		"match": spotify_mode = "off"
+	_spotify_control()
+	_save_window(true)
+	_pop("Spotify · " + spotify_mode, 40)
+
+
+func _audio_visuals_live() -> bool:
+	return spotify_mode == "match" and _now() - visual_rx_at < 0.6
+
+
+func groove() -> Dictionary:
+	if _audio_visuals_live() and song_beat_len > 0:
+		var age := Time.get_unix_time_from_system() - song_beat_at
+		var eighth := song_beat_len * 0.5
+		if age < 2 * song_beat_len:
+			return {"phase": fposmod(age, eighth) / eighth, "len": eighth,
+				"beats": song_beat_index + age / song_beat_len}
+	return music.groove() if music else {}
+
+
+func motion_phase(free_phase: float, beats_per_cycle: float = 1.0) -> float:
+	return TAU * dance_beats / beats_per_cycle if dance_beats >= 0 else free_phase
+
+
+func _dance_frame(a: Dictionary, free_frame: float) -> int:
+	if dance_beats < 0:
+		return int(free_frame) % int(a.frames)
+	# Longer sheets keep the full pose sequence across a two-, four- or eight-beat phrase.
+	var beats_per_loop := clampf(pow(2.0, roundf(log(float(a.frames) / 12.0) / log(2.0))), 1, 8)
+	return floori(fposmod(dance_beats, beats_per_loop) * float(a.frames) / beats_per_loop)
+
+
+func _audio_visuals(dt: float) -> void:
+	song_pulse *= exp(-dt / 0.14)
+	input_shake = maxf(0.0, input_shake - dt * 30.0)
+	var wall := Time.get_unix_time_from_system()
+	while visual_socket.get_available_packet_count() > 0:
+		var packet = JSON.parse_string(visual_socket.get_packet().get_string_from_utf8())
+		if spotify_mode != "match" or not packet is Dictionary:
+			continue
+		visual_rx_at = _now()
+		if packet.has("at") and absf(wall - float(packet.at)) < 0.25 and visual_queue.size() < 64:
+			visual_queue.append(packet)
+	if not _audio_visuals_live():
+		visual_queue.clear()
+		song_beat_len = 0.0
+		return
+	# The queue clock predicts when samples play. Allow half a display frame
+	# for drawing; discard old hits after a stalled or suspended window.
+	for i in range(visual_queue.size() - 1, -1, -1):
+		var event := visual_queue[i]
+		var age := wall - float(event.at)
+		if age < -minf(dt * 0.5, 0.009):
+				continue
+		visual_queue.remove_at(i)
+		if age > 0.12:
+			continue
+		visual_events += 1
+		visual_lag_ms = lerpf(visual_lag_ms, 1000.0 * age, 0.15)
+		var strength := clampf(float(event.strength), 0.0, 1.5)
+		match str(event.kind):
+			"beat":
+				var at := float(event.at)
+				if at <= song_beat_at:
+					continue
+				var elapsed := at - song_beat_at
+				song_beat_index += roundi(clampf(elapsed / song_beat_len, 1.0, 4.0)) if song_beat_len > 0 else 1
+				song_beat_at = at
+				song_beat_len = float(event.beat)
+				song_pulse = maxf(song_pulse, strength * exp(-maxf(age, 0.0) / 0.14))
+			"tap", "fill_start", "fill":
+				_key_sparks(roundi(strength * 9), maxf(0, age))
+				shake = maxf(shake, input_shake * (1.0 if event.kind != "tap" else 0.75))
+				if event.kind == "fill_start":
+					_spawn_shog(true)
+					ripples.append({"pos": caret, "t": maxf(age, 0.0), "hue": hue, "boom": true})
+				if event.kind != "tap":
+					song_pulse = maxf(song_pulse, strength)
+			"kick":
+				_boom()
+				song_pulse = 1.0
+
+
 func _process(dt: float) -> void:
+	_audio_visuals(dt)
+	var previous_dance_beat := floori(dance_beats)
+	var timing := groove()
+	dance_beats = float(timing.get("beats", -1.0))
+	if dance_beats < 0 and _audio_visuals_live():
+		# Before a tempo lock, step on heard attacks and ease into the pose.
+		var since_attack := Time.get_unix_time_from_system() - song_beat_at
+		if since_attack >= 0 and since_attack < 1.5:
+			dance_beats = song_beat_index + 0.70 * (1.0 - exp(-since_attack / 0.18))
+	if music_on and dance_beats >= 0:
+		song_pulse = exp(-6.0 * fposmod(dance_beats, 1.0))
+	spotify_t += dt
+	if spotify_t >= 2.0 and spotify_mode != "off":
+		spotify_t = 0.0
+		_spotify_control()
 	_reader_tick(dt)
 	_reader_place(dt)
 	poll_t += dt
@@ -889,7 +1084,8 @@ func _process(dt: float) -> void:
 	for pp in pops:
 		pp.t += dt
 	pops = pops.filter(func(pp): return pp.t < 1.4)
-	if r >= 5 and randf() < r * 0.004:
+	var spawn_beat := floori(dance_beats) != previous_dance_beat if dance_beats >= 0 else randf() < r * 0.004
+	if r >= 5 and spawn_beat:
 		_spawn_shog(false)
 	var vsz := get_viewport_rect().size
 	var keep: Array = []
@@ -898,17 +1094,17 @@ func _process(dt: float) -> void:
 		f.t += dt
 		sp.position += (f.v as Vector2) * dt * (1.0 + r * 0.07)
 		var a: Dictionary = anims[f.a]
-		var fr := int(f.t * a.fps * (1.0 + r * 0.05)) % int(a.frames)
+		var fr := _dance_frame(a, f.t * a.fps * (1.0 + r * 0.05))
 		sp.region_rect = Rect2((fr % a.cols) * a.w, (fr / a.cols) * a.h, a.w, a.h)
-		sp.scale = Vector2(f.sc, f.sc) * (1.0 + 0.08 * sin(f.t * 9.0))
-		sp.rotation = sin(f.t * 3.0) * f.spin
+		sp.scale = Vector2(f.sc, f.sc) * (1.0 + (0.19 * song_pulse if dance_beats >= 0 or _audio_visuals_live() else 0.08 * sin(f.t * 9.0)))
+		sp.rotation = sin(motion_phase(f.t * 3.0, 2.0)) * f.spin
 		sp.modulate = Color(1, 1, 1, 0.85)
 		if sp.position.x < -200 or sp.position.x > vsz.x + 200:
 			sp.queue_free()
 		else:
 			keep.append(f)
 	swarm = keep
-	var speed := 0.02 + r * 0.05
+	var speed := (0.02 + r * 0.05) * (1.0 + 0.45 * song_pulse)
 	for i in stars.size():
 		var s: Vector3 = stars[i]
 		s.x -= speed * s.z * dt
@@ -938,13 +1134,13 @@ func _animate_shoggoth(dt: float, r: int) -> void:
 		anim_t = 0.0
 	var a: Dictionary = anims[anim]
 	anim_t += dt
-	var fr := int(anim_t * a.fps * (1.0 + r * 0.06)) % int(a.frames)
+	var fr := _dance_frame(a, anim_t * a.fps * (1.0 + r * 0.06))
 	shog.texture = a.tex
 	shog.region_rect = Rect2((fr % a.cols) * a.w, (fr / a.cols) * a.h, a.w, a.h)
 	var sc: float = SHOG_H / float(a.h) * (1.0 + 0.05 * min(r, 10) / 10.0)
-	shog.scale = Vector2(sc, sc)
+	shog.scale = Vector2(sc * (1.0 + 0.10 * song_pulse), sc * (1.0 - 0.07 * song_pulse))
 	var vs := get_viewport_rect().size
-	shog.position = Vector2(vs.x - 85, 118)
+	shog.position = Vector2(vs.x - 85, 118 + 7.0 * song_pulse)
 
 
 # --- look: one small design system (palette, rounded panels, pills, keycaps) ----
@@ -1077,13 +1273,14 @@ func _draw() -> void:
 		draw_rect(Rect2(s.x * W, s.y * H, sl, 1.5 + (1.0 if r > 6 else 0.0)), Color.from_hsv(fmod(hue + s.z * 0.2, 1.0), 0.3 + r * 0.03, 1.0, 0.12 + 0.35 * s.z))
 	for k in 3:  # ribbons that get wilder with momentum
 		var pts := PackedVector2Array()
-		var amp: float = 10.0 + min(r, 30) * 7.0
+		var amp: float = (10.0 + min(r, 30) * 7.0) * (1.0 + 0.35 * song_pulse) + 16 * song_pulse
 		for xi in 41:
 			var xx: float = W * xi / 40.0
-			pts.append(Vector2(xx, H * (0.3 + k * 0.22) + sin(xx * 0.006 * (k + 1) + t * (1.5 + k + r * 0.15)) * amp
-				+ sin(xx * 0.021 + t * 3.1 * (k + 1)) * amp * 0.3))
-		draw_polyline(pts, Color.from_hsv(fmod(hue + k * 0.15, 1.0), 0.7, 1.0, 0.07 + min(r, 30) * 0.006), 2.0 + min(r, 30) * 0.25, true)
+			pts.append(Vector2(xx, H * (0.3 + k * 0.22) + sin(xx * 0.006 * (k + 1) + motion_phase(t * (1.5 + k + r * 0.15), 4.0 / (k + 1))) * amp
+				+ sin(xx * 0.021 + motion_phase(t * 3.1 * (k + 1), 2.0 / (k+1))) * amp * 0.3))
+		draw_polyline(pts, Color.from_hsv(fmod(hue + k * 0.15, 1.0), 0.7, 1.0, 0.07 + min(r, 30) * 0.006 + song_pulse * 0.22), 2.0 + min(r, 30) * 0.25 + song_pulse * 2.0, true)
 	_draw_voice_ribbon(W, H, t)
+	_draw_reader_bar(t)
 	if flash > 0.0:
 		_rbox(Rect2(Vector2.ZERO, vs), Color.from_hsv(hue, 0.6, 1.0, flash * 0.2), 18)
 	if r >= 6:  # warp: the frame itself pulses
@@ -1095,12 +1292,12 @@ func _draw() -> void:
 	if logo_tex:
 		var lh := 44.0
 		var lw: float = lh * logo_tex.get_width() / float(logo_tex.get_height())
-		draw_texture_rect(logo_tex, Rect2(24 + sin(t * (3.0 + r * 0.5)) * min(r, 20) * 0.25, 14, lw, lh), false)
+		draw_texture_rect(logo_tex, Rect2(24 + sin(motion_phase(t * (3.0 + r * 0.5))) * min(r, 20) * 0.25, 14, lw, lh), false)
 		wx = 34.0 + lw
 	var word := "HYPERDRIVE"
 	for ci in word.length():
 		var ch := word[ci]
-		var wob: float = sin(t * (4.0 + r * 0.4) + ci * 0.7) * min(r, 24) * 0.35
+		var wob: float = sin(motion_phase(t * (4.0 + r * 0.4)) + ci * 0.7) * min(r, 24) * 0.35
 		draw_string(fbold, Vector2(wx, 50 + wob), ch, HORIZONTAL_ALIGNMENT_LEFT, -1, hs, Color.from_hsv(fmod(hue + ci * 0.03 * min(r, 10) / 10.0, 1.0), 0.5, 1.0))
 		wx += fbold.get_string_size(ch, 0, -1, hs).x
 	var n_new := 0
@@ -1119,13 +1316,15 @@ func _draw() -> void:
 	elif music_on:
 		mtxt = "♪ %d bpm" % (music.bpm() if music else 126)
 	px += _pill(Vector2(px, 25), mtxt, Color(0.55, 0.9, 0.8), 15, music_on) + 10
+	if spotify_mode != "off":
+		px += _pill(Vector2(px, 25), "Spotify " + spotify_mode + " · " + _clip(spotify_status, 38), C_YOU, 15, spotify_mode == "match") + 10
 	if voice_home and voice_home.listening():
-		var hc := Color(1.0, 0.75, 0.4).lerp(Color.WHITE, 0.2 + 0.2 * sin(t * 4.0))
+		var hc := Color(1.0, 0.75, 0.4).lerp(Color.WHITE, 0.2 + 0.2 * sin(motion_phase(t * 4.0)))
 		px += _pill(Vector2(px, 25), "● voice training · %d/%d Hz" % [int(voice_home.targets.pass_f0), int(voice_home.targets.target_f0)], hc, 15, true) + 10
 	elif voice_want and voice_home and voice_home.active():
 		px += _pill(Vector2(px, 25), "○ voice: starting helper…", Color(1.0, 0.75, 0.4), 15) + 10
 	if voice.get("on", false):
-		var vc := Color(1.0, 0.36, 0.62).lerp(Color.WHITE, 0.3 + 0.3 * sin(t * 6.0))
+		var vc := Color(1.0, 0.36, 0.62).lerp(Color.WHITE, 0.3 + 0.3 * sin(motion_phase(t * 6.0)))
 		px += _pill(Vector2(px, 25), "● listening · " + _clip(str(voice.get("mic", "")), 18), vc, 15, true) + 10
 	if home != "":
 		px += _pill(Vector2(px, 25), "⌂ " + _clip(str(_job(home).get("title", "?")), 18), C_COVE, 15) + 10
@@ -1277,12 +1476,12 @@ func _draw() -> void:
 			draw_string(font, Vector2(left.position.x, left.end.y + 20), "+%d more (tab)" % (jobs.size() - i), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_DIM)
 			break
 		var hot: float = min(r, 30) / 30.0
-		var ctr := tr.get_center() + Vector2(sin(t * (1.3 + hot * 4.0) + i * 1.7), cos(t * (1.1 + hot * 3.0) + i * 2.3)) * (2.0 + hot * 18.0)
+		var ctr := tr.get_center() + Vector2(sin(motion_phase(t * (1.3 + hot * 4.0), 4.0) + i * 1.7), cos(motion_phase(t * (1.1 + hot * 3.0), 4.0) + i * 2.3)) * (2.0 + hot * 18.0)
 		tile_rects[j.id] = tr
 		bubble_pos[j.id] = ctr
 		var busy: bool = j.status == "running" or (j.status == "cove" and j.get("cove") == "busy")
-		var breathe: float = (0.025 if busy else 0.0) * sin(t * 4.0 + i) + hot * 0.06 * sin(t * (7.0 + i % 3) + i)
-		draw_set_transform(ctr, sin(t * (2.0 + hot * 5.0) + i * 1.3) * (0.004 + hot * 0.05), Vector2.ONE * (1.0 + breathe))
+		var breathe: float = (0.025 if busy else 0.0) * sin(motion_phase(t * 4.0) + i) + hot * 0.06 * sin(motion_phase(t * (7.0 + i % 3)) + i)
+		draw_set_transform(ctr, sin(motion_phase(t * (2.0 + hot * 5.0), 2.0) + i * 1.3) * (0.004 + hot * 0.05), Vector2.ONE * (1.0 + breathe))
 		tr = Rect2(-tr.size / 2, tr.size)
 		var stc: Array = _state(j)
 		var col: Color = stc[0]
@@ -1303,10 +1502,10 @@ func _draw() -> void:
 		if prev != "":
 			draw_string(mono, tr.position + Vector2(20, 86), _fit(prev, mono, 13, TW - 40), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1, 1, 1, 0.45))
 		if j.status == "running" or (j.status == "cove" and j.get("cove") == "busy"):
-			var sweep: float = fmod(t * 0.7 + i * 0.13, 1.0)
+			var sweep: float = fmod(motion_phase(TAU * t * 0.7, 2.0) / TAU + i * 0.13, 1.0)
 			_rbox(Rect2(tr.position + Vector2(10 + (TW - 80) * sweep, TH - 5), Vector2(60, 3)), col, 2)
 		if (j.status == "done" and not _is_seen(j)) or (j.status == "cove" and j.get("cove") == "idle"):
-			var pulse := 7.0 + 2.0 * sin(t * 6.0)
+			var pulse := 7.0 + 2.0 * sin(motion_phase(t * 6.0))
 			draw_circle(Vector2(tr.end.x - 14, tr.position.y + 14), pulse, C_YOU)
 		if j.id == home:
 			draw_string(fbold, Vector2(tr.end.x - 34, tr.end.y - 12), "⌂", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, C_COVE)
@@ -1348,7 +1547,7 @@ func _draw() -> void:
 			by -= 40
 	draw_line(Vector2(24, H - 46), Vector2(W - 24, H - 46), C_EDGE, 1.0)
 	_prompts(Vector2(28, H - 36), [["tab", "select"], ["⌘J", "next answer"], ["⌘→ ⌘←", "good / bad"], ["⌘O", "to Cove"],
-		["⌘P", "pull back"], ["⌘I", "bring in"], ["⌘D", "voice"], ["⌘M", "music"], ["⌘H", "home"], ["⌘Z", "undo"], ["⌘⌫", "dismiss"], ["⌘F", "full"], ["⌘= ⌘-", "size"]], 14, W - 20)
+		["⌘P", "pull back"], ["⌘I", "bring in"], ["⌘D", "voice"], ["⌘M", "music"], ["⌘G", "games"], ["⌘H", "home"], ["⌘Z", "undo"], ["⌘⌫", "dismiss"], ["⌘F", "full"], ["⌘= ⌘-", "size"]], 14, W - 20)
 	if help_on:
 		_draw_help(W, H)
 	if picker_on:
@@ -1504,7 +1703,7 @@ func _draw_decoding(p: Dictionary, card: Rect2, first: bool) -> void:
 	if not decode_t.has(p.pid):
 		decode_t[p.pid] = _now()
 	var el: float = _now() - float(decode_t[p.pid])
-	var sweep: float = fmod(el * 0.8, 1.0)
+	var sweep: float = fmod(motion_phase(TAU * el * 0.8, 2.0) / TAU, 1.0)
 	draw_rect(Rect2(card.position + Vector2(card.size.x * sweep - 80, 0), Vector2(160, card.size.y)),
 		Color.from_hsv(fmod(hue + 0.4, 1.0), 0.6, 1.0, 0.18))
 	var raw := str(p.raw)
@@ -1534,7 +1733,7 @@ const WIN_FILE := DIR + "/window.json"
 func _save_window(force: bool) -> void:
 	var w := get_window()
 	var d := {"screen": w.current_screen, "pos": [w.position.x, w.position.y], "size": [w.size.x, w.size.y],
-		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on, "sampling": sampling, "order": card_order}
+		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on, "spotify": spotify_mode, "sampling": sampling, "order": card_order, "games": games_mode}
 	var js := JSON.stringify(d)
 	if js == win_saved and not force:
 		return
@@ -1559,15 +1758,17 @@ func _restore_window() -> bool:
 	_set_input(str(d.get("input", "")))
 	selected = str(d.get("selected", ""))
 	home = str(d.get("home", ""))
-	music_on = bool(d.get("music", false))
+	spotify_mode = str(d.get("spotify", spotify_mode))
+	music_on = bool(d.get("music", false)) and spotify_mode != "match"
 	sampling = bool(d.get("sampling", true))
 	card_order = "decoded" if str(d.get("order", "typed")) == "decoded" else "typed"
+	games_mode = str(d.get("games", "all"))
 	if bool(d.get("full", false)):
 		w.mode = Window.MODE_FULLSCREEN
 	return true
 
 
-const SCRIPTS := ["Hyperdrive.gd", "Music.gd", "Voice.gd"]
+const SCRIPTS := ["Hyperdrive.gd", "Music.gd", "Voice.gd", "Games.gd"]
 
 
 func _scripts_mtime() -> int:
@@ -1690,9 +1891,11 @@ func _draw_help(W: float, H: float) -> void:
 		["⌘I", "bring in any Claude already running in the Cove"],
 		["⌘H", "pin the selected agent as home: lines typed with nothing selected go to it"],
 		["⌘⌫", "dismiss the selected bubble (stops its agent)"],
+		["⌘G", "beat lane on or off: with Spotify playing, tabs ride the song's beats and any key taps them"],
 		["C-t", "card order: the order you typed them, or the order they finished decoding (the top card, which ⏎ runs, never moves under you)"],
 		["C-.  C-,", "reader: pause / back a paragraph (answers step through on their own; they wait while you type)"],
 		["C-l  C-r  C-= C--", "reader: newest unread · replay what you missed · faster / slower"],
+		["⌘⇧S", "Spotify: learn segment BPM, match songs and pulse the audio as you type, off"],
 		["⌘⇧M", "your voice in the music on/off: grains of your passing takes, in key, on the beat"],
 		["⌘M", "music on/off: layers build as you type faster, keys play notes (one per 16th), sends drop, keep it up and it shifts up a gear"],
 		["⌘D (home)", "voice training: always listening, no key to hold; a phrase that passes goes in the line, a near miss goes in marked, a miss waits for C-y. ⏎ still sends"],
@@ -1743,6 +1946,12 @@ var rd_replays := {}         # job id -> times the missed paragraphs came round 
 var rd_read := {}            # job id -> the text already read to the end (feed)
 var rd_place := false        # find the eye-line once the new text is laid out
 var rd_scroll := -1.0
+var rd_dwell := 1.0           # this paragraph's full dwell, for the fill bar
+var rd_typed := 0.0           # seconds of it spent typing
+var rd_mark := ""             # job:paragraph the two above belong to
+var rd_py := Vector2(-1, -1)  # the current paragraph's top and bottom in the answer's text
+var rd_slow := false
+var follow_end := false       # glide the answer to its newest text once it's laid out          # typing right now: the reader is slowed, not stopped
 var send_t := -10.0
 
 
@@ -1853,15 +2062,20 @@ func _reader_tick(dt: float) -> void:
 	var now := _now()
 	if now < rd_hold_until:
 		return
-	var after_send := now - send_t < 3.0   # ⏎ is a breakpoint: keep going a moment
-	if not after_send and now - last_key < 1.0:
-		rd_hit = true                       # typing: freeze, and count it as missed
-		return
-	if not after_send and now - last_key < 1.5:
-		return
-	if rd_hit:
-		rd_left = max(rd_left, 1.5)
-	rd_left -= dt
+	var mark := "%s:%d" % [rd_job, rd_i]
+	if mark != rd_mark:
+		rd_mark = mark
+		rd_dwell = max(rd_left, 0.1)
+		rd_typed = 0.0
+	# Typing slows the reader instead of stopping it: someone who never stops
+	# typing still gets the answer moving past. A paragraph typed through
+	# almost entirely counts as missed and comes round again at the end.
+	var after_send := now - send_t < 3.0   # ⏎ is a breakpoint: full speed a moment
+	rd_slow = not after_send and now - last_key < 1.0
+	if rd_slow:
+		rd_typed += dt
+	rd_hit = rd_typed > 0.85 * rd_dwell / 0.55
+	rd_left -= dt * (0.55 if rd_slow else 1.0)
 	if rd_left > 0.0:
 		return
 	if not rd_hit:
@@ -1927,11 +2141,21 @@ func _reader_render() -> String:
 
 func _reader_place(dt: float) -> void:
 	var sb := answer.get_v_scroll_bar()
+	if follow_end and answer.is_finished():
+		follow_end = false
+		if _now() >= rd_hold_until:
+			rd_scroll = max(0.0, sb.max_value - answer.size.y)
 	if rd_place and answer.is_finished():
 		rd_place = false
-		var at := answer.get_parsed_text().find("▸")
+		var pt := answer.get_parsed_text()
+		var at := pt.find("▸")
+		rd_py = Vector2(-1, -1)
 		if at >= 0:
 			rd_scroll = max(0.0, answer.get_line_offset(answer.get_character_line(at)) - answer.size.y * 0.28)
+			var end := pt.find("\n\n", at)
+			var last_line := answer.get_character_line(end if end > at else pt.length() - 1)
+			rd_py = Vector2(answer.get_line_offset(answer.get_character_line(at)),
+				answer.get_line_offset(last_line) + 30.0)
 	if rd_scroll >= 0.0:  # glide there (ease-out, ~180 ms), then stay still
 		sb.value = lerp(sb.value, rd_scroll, 1.0 - exp(-dt / 0.06))
 		if absf(sb.value - rd_scroll) < 1.0:
@@ -2020,7 +2244,7 @@ func _draw_voice_ribbon(W: float, H: float, t: float) -> void:
 		var pts := PackedVector2Array()
 		for xi in 61:
 			var xx: float = W * xi / 60.0
-			pts.append(Vector2(xx, y + sin(xx * 0.012 + t * 5.0) * amp * (1.0 if ok else 0.6) + (0.0 if ok else sin(xx * 0.004) * 8.0)))
+			pts.append(Vector2(xx, y + sin(xx * 0.012 + motion_phase(t * 5.0, 2.0)) * amp * (1.0 if ok else 0.6) + (0.0 if ok else sin(xx * 0.004) * 8.0)))
 		if ok:  # in the band: a calm glow under it
 			draw_polyline(pts, Color(col.r, col.g, col.b, 0.12 * a), 18.0, true)
 		draw_polyline(pts, Color(col.r, col.g, col.b, 0.75 * a), 3.0, true)
@@ -2030,3 +2254,26 @@ func _draw_voice_ribbon(W: float, H: float, t: float) -> void:
 		draw_string(fbold, Vector2(W * 0.5 - 120, base - 30), voice_home.flash_text, HORIZONTAL_ALIGNMENT_CENTER, 240, 28, Color(c.r, c.g, c.b, k))
 		if voice_home.flash_pass:
 			draw_rect(Rect2(0, base - 60 * k, W, 120 * k), Color(c.r, c.g, c.b, 0.05 * k))
+
+
+func _draw_reader_bar(t: float) -> void:
+	# The pacer: a bar beside the paragraph being read, filling as its time runs
+	# out, with a glowing head. Blue and slower while you type; it never stops.
+	if rd_job == "" or rd_done or rd_paused or rd_py.x < 0.0 or rd_chunks.is_empty():
+		return
+	var sb := answer.get_v_scroll_bar()
+	var top := answer.position.y
+	var bot := answer.position.y + answer.size.y
+	var y0: float = clamp(top + rd_py.x - sb.value, top, bot)
+	var y1: float = clamp(top + rd_py.y - sb.value, top, bot)
+	if y1 - y0 < 8.0:
+		return
+	var x := answer.position.x - 16.0
+	var frac: float = clamp(1.0 - rd_left / max(rd_dwell, 0.1), 0.0, 1.0)
+	var col := Color("#6cb6ff") if rd_slow else Color("#ffcc66")
+	draw_line(Vector2(x, y0), Vector2(x, y1), Color(col, 0.18), 4.0)
+	var yh := lerpf(y0, y1, frac)
+	draw_line(Vector2(x, y0), Vector2(x, yh), col, 4.0)
+	var pulse := 0.5 + 0.5 * sin(motion_phase(t * (5.0 if rd_slow else 9.0)))
+	draw_circle(Vector2(x, yh), 6.0 + 3.0 * pulse, Color(col, 0.25 + 0.2 * pulse))
+	draw_circle(Vector2(x, yh), 4.0, col)

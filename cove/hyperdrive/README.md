@@ -80,6 +80,38 @@ filter. Each send is a drop. Keep the energy up for two bars and the track
 shifts up a gear, to 141 and then 159 BPM, a whole tone higher each time.
 It comes back down slowly.
 
+On macOS, Spotify Learn runs in the background. It reads the current track
+from the desktop app and estimates BPM from 16-second windows of local
+Spotify output. It stores the track, segment times, BPM and typing cadence
+in `~/Library/Application Support/Hyperdrive/spotify.sqlite3`. Audio stays
+in memory. Pauses, seeks and track changes discard incomplete measurements.
+Quiet passages and irregular rhythms can leave gaps.
+
+⌘⇧S cycles through Learn, Match and Off. Learn leaves Spotify playback alone.
+In Match, each key adds a bright rhythmic accent over the song. The same
+shake value that moves the window drives the strength and speed of the accents.
+Match takes the sound for each hit from recent attacks in the playing song.
+It picks brighter slices for taps and bass-rich slices for sends, preserving
+their stereo position and pitch. The Mach 1 flash and each 25-key streak
+trigger a three-hit sixteenth-note fill. Until a suitable attack is available,
+Match accents the current passage. The short audio buffer lives in memory.
+
+The main shoggoth and the swarm step through their sprite sheets in whole
+beats. Ribbons, tile motion and the rhythm lane use the same playback phase.
+Typing controls intensity. Percussion has 6 dB of extra gain before peak
+limiting. The audio renderer timestamps each tap,
+fill hit and send on its playback clock. Those timestamps drive the caret
+sparks and expanding rings, including each separate hit of a fill.
+Match also lifts the volume with typing speed and returns to your volume at idle.
+While you are typing, it switches near the end of a track
+to a learned passage whose BPM and observed typing cadence fit your pace.
+Songs play at their original speed. Closing the window returns Match to
+background learning. Select Off to stop indexing.
+
+BPM capture requires local Spotify playback, macOS 14.2 or newer, and the
+Xcode Command Line Tools. Allow Automation and System Audio Recording if
+macOS prompts. Spotify Connect playback on another device supplies no local audio.
+
 Voice (⌘D) records your microphone with ffmpeg and transcribes it locally
 with a resident `whisper-server`. A phrase joins the line you are typing; it
 is never sent without Enter.
@@ -98,15 +130,26 @@ off). Without the helper, ⌘D is plain dictation.
 The answer panel steps through the newest answer a paragraph at a time. The
 current paragraph sits at a fixed line with the last one above it, and each
 stays up for its reading time (250 words a minute, between 1.5 and 8
-seconds). It waits while you type, since nobody reads and writes at once, and
-counts what you typed through as missed: at the end, the missed paragraphs
-come round again, up to twice. With no tile selected, it reads the unread
+seconds). Typing slows it down rather than stopping it, and a bar beside the
+paragraph fills as its time runs out. A paragraph you typed through almost
+entirely comes round again once at the end. New text in a response glides
+into view by itself, unless you've just scrolled. With no tile selected, it reads the unread
 answers to you, oldest first, without changing where your typing goes.
 
 Smooth scrolling and one-word-at-a-time speed reading both measurably hurt
 reading, so it does neither. Highlighting is sparse on purpose: outcomes in
 green, failures in red, open questions and "needs" in amber, numbers and
 file paths. Agents are asked to put the outcome in their first line.
+
+## Beat lane
+
+With Spotify playing, flat tabs ride a lane along the bottom on the song's
+beats, Guitar Hero style. Any key taps: letters, Tab, Enter, so ordinary
+typing plays it. A missed tab greys out and the combo halves; nothing else
+happens. Where the beats fall comes from the song's own audio
+(`spotify_beats.m`, a private CoreAudio tap that saves nothing), never from
+your keys, so the lane is in time from the first tab. macOS asks once for
+System Audio Recording. ⌘G turns it off.
 
 ## Keys
 
@@ -121,6 +164,8 @@ file paths. Agents are asked to put the outcome in their first line.
 | ⌘O ⌘P ⌘I | to Cove, pull back, bring in |
 | ⌘H | make the selected agent home |
 | ⌘D ⌘M | voice, music |
+| ⌘G | beat lane on / off |
+| ⌘⇧S | Spotify Learn / Match / Off |
 | ⌘Z | undo the last run |
 | ⌘⌫ | dismiss the selected tile |
 | ⌘F, ⌘= ⌘- | full screen, size |

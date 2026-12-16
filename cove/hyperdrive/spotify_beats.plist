@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.cove.hyperdrive.spotify-beats</string>
+<key>CFBundleName</key><string>Hyperdrive beats</string>
+<key>NSAudioCaptureUsageDescription</key><string>Find where the beats fall in the Spotify song playing, for Hyperdrive's beat lane. Nothing is recorded or saved.</string>
+</dict></plist>
