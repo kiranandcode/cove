@@ -58,6 +58,7 @@ var render_thread: Thread
 var sampling := true
 var samples: Array = []      # {wav: AudioStreamWAV, f0, len}
 var grains: Array[AudioStreamPlayer] = []
+var grain_tw := {}           # player -> its envelope tween, killed before the player is reused
 var last_8th := -1
 var answer_until := 0.0
 var script_dir := ""
@@ -241,8 +242,7 @@ func add_sample(path: String, hz: float, passed: bool) -> void:
 	var w := AudioStreamWAV.load_from_file(path)
 	if w == null:
 		return
-	var n := w.data.size() / 2.0 / (2.0 if w.stereo else 1.0)
-	samples.append({"wav": w, "f0": hz, "len": n / w.mix_rate})
+	samples.append({"wav": w, "f0": hz, "len": w.get_length()})
 	if samples.size() > 6:
 		samples.pop_front()
 	if passed:
@@ -272,7 +272,10 @@ func _grain(bar: int) -> void:
 	g.pitch_scale = clamp(best / float(s.f0), 0.5, 2.0) * _speed()
 	g.volume_db = -50.0
 	g.play(randf_range(0.1, max(0.1, float(s.len) - dur * 2.0 - 0.1)))
+	if grain_tw.has(g) and grain_tw[g].is_valid():
+		grain_tw[g].kill()
 	var tw := create_tween()  # 10 ms in, hold, 40 ms out: no clicks
+	grain_tw[g] = tw
 	tw.tween_property(g, "volume_db", -15.0, 0.01)
 	tw.tween_interval(dur)
 	tw.tween_property(g, "volume_db", -60.0, 0.04)

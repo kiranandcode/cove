@@ -1398,7 +1398,7 @@ func _home_phrase(r: Dictionary) -> void:
 	var rs: Array = r.get("reasons", [])
 	if not rs.is_empty():
 		why = str(rs[0])
-	if int(r.gen) != line_gen and int(r.gen) >= 0:
+	if int(r.gen) != line_gen:  # its line is gone (or unknown): hold it, never guess
 		kill_ring = text
 		_pop("voice held · C-y puts it in", 34)
 		return

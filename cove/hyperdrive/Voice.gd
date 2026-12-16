@@ -38,7 +38,9 @@ var voiced_at := -1.0
 var last_voiced := 0.0
 var wait_until := 0.0
 var keep_i := 0
-var pending: Array = []       # takes stopped, waiting for results: {gen, wav, t}
+var pending := {}             # tag -> {gen, wav}: takes stopped, waiting for their results
+var tag_n := 0
+var cur_tag := ""
 var phrase_gen := -1
 
 # live, smoothed, for the ribbon
@@ -152,6 +154,10 @@ func _ensure() -> void:
 	taking = false
 	if Time.get_ticks_msec() - launched_ms > 15000:  # not running: start it, as the Cove does
 		launched_ms = Time.get_ticks_msec()
+		var ps := []
+		OS.execute("/usr/bin/pgrep", ["-f", "cove_voice.py"], ps)
+		if str(ps[0] if ps.size() > 0 else "").strip_edges() != "":
+			return  # it's still loading its models: don't start a second one
 		OS.create_process("/bin/sh", ["-c",
 			"cd \"%s\" && exec \"$HOME/.local/bin/uv\" run cove_voice.py >>/tmp/cove-voice.log 2>&1" % _path(VOICE_DIR)])
 
@@ -204,7 +210,11 @@ func _on_event(m: Dictionary) -> void:
 				var d := float(m.dF)
 				df = d if df <= 0.0 else lerp(df, d, 0.3)
 		"result":
-			var p: Dictionary = pending.pop_front() if not pending.is_empty() else {}
+			var tg := str(m.get("tag", ""))
+			var p: Dictionary = pending.get(tg, {})
+			pending.erase(tg)
+			if tg == "" or not tg.begins_with("hd-"):
+				return  # not one of ours
 			if bool(m.get("empty", false)) or str(m.get("text", "")).strip_edges() == "":
 				return
 			var hz := float(m.get("f0", 0.0) if m.get("f0") != null else 0.0)
@@ -237,7 +247,9 @@ func _on_event(m: Dictionary) -> void:
 func _start_take() -> void:
 	keep_i = (keep_i + 1) % KEEP_N
 	var wav := data_dir + "/voice/takes/take-%d.wav" % keep_i
-	_send({"cmd": "start", "passive": true, "keep": wav})
+	tag_n += 1
+	cur_tag = "hd-%d" % tag_n
+	_send({"cmd": "start", "passive": true, "keep": wav, "tag": cur_tag})
 	taking = true
 	take_t = _now()
 	voiced_at = -1.0
@@ -269,8 +281,8 @@ func _process(dt: float) -> void:
 		return
 	if voiced_at >= 0.0 and (now - last_voiced > END_SILENCE or now - voiced_at > MAX_PHRASE):
 		# the phrase is over: judge it, and keep listening straight away
-		_send({"cmd": "stop"})
-		pending.append({"gen": phrase_gen, "wav": str(get_meta("wav", "")), "t": now})
+		_send({"cmd": "stop", "tag": cur_tag})
+		pending[cur_tag] = {"gen": phrase_gen, "wav": str(get_meta("wav", ""))}
 		taking = false
 	elif voiced_at < 0.0 and now - take_t > REFRESH_S:
 		_send({"cmd": "cancel"})
