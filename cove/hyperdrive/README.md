@@ -10,7 +10,7 @@ typing the next line. Answers come back as tiles; rate them good or bad, or
 reply.
 
 <!-- demo: paste the webm here -->
-https://github.com/kirancodes/hyperdrive/assets/demo.webm
+(demo video coming)
 
 <p align="center"><img width="100%" src="docs/board.png" alt="the board: input line, decoded cards, agent tiles, answer panel" /></p>
 
@@ -48,7 +48,9 @@ a board of live terminals. With Cove running:
 - ⌘O hands the selected agent to a Cove terminal. It is the same
   conversation, now interactive.
 - ⌘P pulls it back once it goes idle.
-- ⌘I lists every Claude running in the Cove and brings one in as a tile.
+- ⌘I lists every agent in the Cove, Claude or Codex, live or parked, and
+  brings one in as a tile. Type to filter the list. A message to a parked
+  one wakes it first.
   Replies are typed into its terminal. Text and Enter are sent separately,
   because Claude Code reads both in one write as a paste.
 
@@ -76,6 +78,21 @@ Voice (⌘D) records your microphone with ffmpeg and transcribes it locally
 with a resident `whisper-server`. Mid-line, a phrase joins what you are
 typing. On an empty line it goes out as its own prompt.
 
+## Reading answers without stopping
+
+The answer panel steps through the newest answer a paragraph at a time. The
+current paragraph sits at a fixed line with the last one above it, and each
+stays up for its reading time (250 words a minute, between 1.5 and 8
+seconds). It waits while you type, since nobody reads and writes at once, and
+counts what you typed through as missed: at the end, the missed paragraphs
+come round again, up to twice. With no tile selected, it reads the unread
+answers to you, oldest first, without changing where your typing goes.
+
+Smooth scrolling and one-word-at-a-time speed reading both measurably hurt
+reading, so it does neither. Highlighting is sparse on purpose: outcomes in
+green, failures in red, open questions and "needs" in amber, numbers and
+file paths. Agents are asked to put the outcome in their first line.
+
 ## Keys
 
 | Key | Does |
@@ -92,6 +109,9 @@ typing. On an empty line it goes out as its own prompt.
 | ⌘Z | undo the last run |
 | ⌘⌫ | dismiss the selected tile |
 | ⌘F, ⌘= ⌘- | full screen, size |
+| C-. C-, | pause the reader, back a paragraph |
+| C-l C-r | newest unread paragraph, replay what you missed |
+| C-= C-- | read faster, slower |
 | ⌘/ | every key |
 
 Emacs line editing works too: C-a, C-e, C-k, C-w, C-b, C-f.
