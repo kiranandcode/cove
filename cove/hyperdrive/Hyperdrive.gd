@@ -87,6 +87,7 @@ var reload_err := ""
 var demo_left := 0
 var picker_on := false         # ⌘I: pick a Claude running in the Cove to bring in
 var picker_i := 0
+var picker_q := ""            # type to filter the ⌘I list
 var agents: Array = []
 var demo_keep: Array = ["", 0]             # touch DIR/demo to fake a typing burst (for testing the effects)
 
@@ -237,7 +238,7 @@ func _send(req: Dictionary) -> void:
 
 
 func _show_answer() -> void:
-	var j := _job(selected)
+	var j := _job(selected if selected != "" else rd_job)
 	if j.is_empty():
 		var n := 0
 		for x in jobs:
@@ -246,26 +247,39 @@ func _show_answer() -> void:
 		answer.text = "[color=#ffffff88]type what's in your head and hit ⏎. messy is fine.\n\n" \
 			+ "%d running · %d new answers (⌘J)[/color]" % [running, n]
 		return
-	seen[j.id] = j.updated
+	if selected != "":
+		seen[j.id] = j.updated
+	var reading: bool = str(j.id) == rd_job and rd_chunks.size() > 0
+	var live: bool = j.status == "cove" and str(j.get("live", "")) != ""
+	var hist: Array = j.get("history", [])
 	var t := ""
-	for h in j.get("history", []):
+	for hi in hist.size():
+		var h: Dictionary = hist[hi]
 		var who: String = h.role
+		if reading and not live and hi == hist.size() - 1 and who != "you":
+			t += _reader_render()  # the newest answer, stepping through
+			continue
 		var body := _md(str(h.text))
-		t += ("[color=#c9a0ff]you:[/color] " if who == "you" else "") + body + "\n\n"
+		var old := hi < hist.size() - 2
+		t += ("[color=#c9a0ff]you:[/color] " if who == "you" else "") + ("[color=#ffffff99]" + body + "[/color]" if old else body) + "\n\n"
 	if j.status == "cove":
 		var cs := str(j.get("cove", "starting"))
 		t += "[color=#7fc4ff]in the Cove · %s[/color]\n\n" % {"busy": "cooking…", "idle": "waiting for you",
-			"gone": "its Claude has exited", "starting": "starting…"}.get(cs, cs)
-		if str(j.get("live", "")) != "":
-			t += str(j.live).replace("[", "[lb]")
+			"gone": "its agent has exited", "asleep": "asleep (a message wakes it)", "starting": "starting…"}.get(cs, cs)
+		if live:
+			t += _reader_render() if reading else _md(str(j.live))
 	if j.status in ["queued", "running"]:
 		t += "[color=#ffffff66]… working[/color]"
 	elif j.status == "error":
 		t += "[color=#ff8888]%s[/color]" % str(j.answer).replace("[", "[lb]")
 	if answer.text != t:
-		var at_end: bool = answer.get_v_scroll_bar().value >= answer.get_v_scroll_bar().max_value - answer.size.y - 4
+		var sb := answer.get_v_scroll_bar()
+		var keep := sb.value
+		var at_end: bool = sb.value >= sb.max_value - answer.size.y - 4
 		answer.parse_bbcode(t)
-		if at_end:
+		if reading:
+			sb.value = keep  # the reader glides to the eye-line from here
+		elif at_end:
 			answer.scroll_to_line(answer.get_line_count())
 
 
@@ -326,6 +340,7 @@ func _md(t: String) -> String:
 
 func _md_inline(t: String) -> String:
 	t = t.replace("[", "[lb]")
+	t = _hl_prose(t)
 	t = _re_head.sub(t, "[b]$1[/b]", true)
 	t = _re_bold.sub(t, "[b]$1[/b]", true)
 	t = _re_code.sub(t, "[code][color=#9fe0ff]$1[/color][/code]", true)
@@ -485,8 +500,10 @@ func _unhandled_input(e: InputEvent) -> void:
 					_pop("⌂ HOME" if home != "" else "⌂ cleared", 44)
 				KEY_I:
 					_send({"kind": "list_agents"})
+					agents = []  # show "looking…" until the fresh list lands, never a stale one
 					picker_on = true
 					picker_i = 0
+					picker_q = ""
 				KEY_O:
 					if selected != "":
 						_send({"kind": "to_cove", "id": selected})
@@ -620,8 +637,11 @@ func _emacs(k: Key) -> bool:
 		KEY_G: _escape()
 		KEY_N: _select(1)
 		KEY_P: _select(-1)
-		KEY_V: answer.get_v_scroll_bar().value += 200
-		_: return false
+		KEY_V:
+			answer.get_v_scroll_bar().value += 200
+			rd_hold_until = _now() + 6.0
+			rd_scroll = -1.0
+		_: return _reader_key(k)
 	return true
 
 
@@ -682,6 +702,7 @@ func _verdict(good: bool) -> void:
 
 
 func _burst() -> void:
+	send_t = _now()
 	if music:  # every send (⏎, ⌘⏎, run-when-ready, voice) is a drop
 		music.drop()
 	var c := get_viewport_rect().size * Vector2(0.3, 0.6)
@@ -733,6 +754,8 @@ func _shot() -> void:
 
 
 func _process(dt: float) -> void:
+	_reader_tick(dt)
+	_reader_place(dt)
 	poll_t += dt
 	if poll_t > 0.7:
 		poll_t = 0.0
@@ -1101,7 +1124,13 @@ func _draw() -> void:
 	var right := Rect2(W * 0.5, top, W * 0.5 - 24, H - top - 46)
 	_rbox(right, C_PANEL, 16, C_EDGE, 1)
 	var sj := _job(selected)
-	if sj.is_empty():
+	var rj := _job(rd_job)
+	if sj.is_empty() and not rj.is_empty():
+		var rt := _fit("reading · " + str(rj.title), fbold, 20, right.size.x * 0.42)
+		draw_string(fbold, right.position + Vector2(22, 36), rt, HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(1, 0.85, 0.5))
+		_prompts(right.position + Vector2(40 + fbold.get_string_size(rt, 0, -1, 20).x, 17),
+			[["C-.", "pause" if not rd_paused else "resume"], ["C-,", "back"], ["tab", "pick one"]], 15, right.end.x - 10)
+	elif sj.is_empty():
 		draw_string(fbold, right.position + Vector2(22, 36), "no agent selected", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, C_DIM)
 		_prompts(right.position + Vector2(220, 17), [["tab", "pick one"], ["⌘J", "next new answer"]], 15, right.end.x - 10)
 	else:
@@ -1113,6 +1142,13 @@ func _draw() -> void:
 		hx += _pill(Vector2(hx, right.position.y + 15), str(sj.get("mode", "research")), C_BUILD if sj.get("mode") == "build" else C_RUN, 13) + 8
 		_pill(Vector2(hx, right.position.y + 15), str(stc[1]), stc[0], 13, true)
 	draw_line(right.position + Vector2(16, 56), Vector2(right.end.x - 16, right.position.y + 56), C_EDGE, 1.0)
+	if rd_job != "" and rd_chunks.size() > 1:  # where the reader is, and its pace
+		var frozen := _now() - last_key < 1.0 and _now() - send_t >= 3.0
+		var st := "⏸ paused" if rd_paused else ("✎ waits while you type" if frozen and not rd_done else ("✓ read" if rd_done else "▶"))
+		var prog := "%s  ¶ %d/%d · %d wpm" % [st, rd_i + 1, rd_chunks.size(), RD_WPM[rd_wpm_i]]
+		draw_string(mono, Vector2(right.end.x - 400, right.position.y + 37), prog, HORIZONTAL_ALIGNMENT_RIGHT, 380, 15, Color(1, 1, 1, 0.5))
+		var frac := float(rd_i + (0 if rd_done else 1) - clamp(rd_left / max(_dwell(rd_chunks[rd_i]), 0.01), 0.0, 1.0)) / rd_chunks.size()
+		draw_line(right.position + Vector2(16, 56), right.position + Vector2(16 + (right.size.x - 32) * clamp(frac, 0.0, 1.0), 56), Color(1, 0.8, 0.4, 0.8), 2.0)
 
 	bubble_pos.clear()
 	tile_rects.clear()
@@ -1205,9 +1241,28 @@ func _draw() -> void:
 		_draw_picker(W, H)
 
 
+func _picker_list() -> Array:
+	if picker_q == "":
+		return agents
+	var out: Array = []
+	for a in agents:
+		if picker_q.to_lower() in (str(a.name) + " " + str(a.get("cwd", ""))).to_lower():
+			out.append(a)
+	return out
+
+
 func _picker_key(e: InputEventKey) -> void:
 	var k: Key = e.keycode
-	var n := agents.size()
+	var list := _picker_list()
+	var n := list.size()
+	if k == KEY_BACKSPACE and not e.meta_pressed:
+		picker_q = picker_q.substr(0, max(0, picker_q.length() - 1))
+		picker_i = 0
+		return
+	if e.unicode >= 32 and not e.meta_pressed and not e.ctrl_pressed:
+		picker_q += char(e.unicode)
+		picker_i = 0
+		return
 	if k == KEY_ESCAPE or (e.ctrl_pressed and k == KEY_G) or (e.meta_pressed and k == KEY_I):
 		picker_on = false
 	elif k == KEY_DOWN or (k == KEY_TAB and not e.shift_pressed) or (e.ctrl_pressed and k == KEY_N):
@@ -1215,9 +1270,9 @@ func _picker_key(e: InputEventKey) -> void:
 	elif k == KEY_UP or (k == KEY_TAB and e.shift_pressed) or (e.ctrl_pressed and k == KEY_P):
 		picker_i = (picker_i - 1 + max(n, 1)) % max(n, 1)
 	elif (k == KEY_ENTER or k == KEY_KP_ENTER) and n > 0:
-		var a: Dictionary = agents[clamp(picker_i, 0, n - 1)]
+		var a: Dictionary = list[clamp(picker_i, 0, n - 1)]
 		_send({"kind": "adopt", "sid": a.sid, "pane": a.pane, "name": a.name, "cwd": a.cwd,
-			"cove_session": a.get("cove_session", "")})
+			"cove_session": a.get("cove_session", ""), "agent": a.get("agent", "claude")})
 		picker_on = false
 		_pop("← " + str(a.name).substr(0, 24), 40)
 		flash = 0.7
@@ -1230,11 +1285,19 @@ func _draw_picker(W: float, H: float) -> void:
 	draw_rect(r, Color(0.03, 0.04, 0.1, 0.97))
 	draw_rect(r, Color(0.35, 0.7, 1.0), false, 3.0)
 	draw_string(font, r.position + Vector2(30, 50), "BRING IN A COVE AGENT", HORIZONTAL_ALIGNMENT_LEFT, -1, 32, Color(0.5, 0.8, 1.0))
-	draw_string(font, r.position + Vector2(30, 82), "↑↓ / tab pick   ·   ⏎ bring it in (it keeps running in the Cove)   ·   esc close",
+	draw_string(font, r.position + Vector2(30, 82), "type to filter   ·   ↑↓ / tab pick   ·   ⏎ bring it in (it keeps running in the Cove; a sleeping one wakes)   ·   esc close",
 		HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 60, 17, Color(1, 1, 1, 0.6))
+	var list := _picker_list()
+	var q := "filter: " + picker_q + "▏" if picker_q != "" else "filter: type a name"
+	draw_string(mono, r.position + Vector2(r.size.x - 420, 50), q, HORIZONTAL_ALIGNMENT_LEFT, 390, 20,
+		Color(1, 0.85, 0.4) if picker_q != "" else Color(1, 1, 1, 0.35))
 	if agents.is_empty():
-		draw_string(font, r.position + Vector2(30, 140), "looking for Claudes in the Cove…", HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(1, 1, 1, 0.5))
+		draw_string(font, r.position + Vector2(30, 140), "looking for agents in the Cove…", HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(1, 1, 1, 0.5))
 		return
+	if list.is_empty():
+		draw_string(font, r.position + Vector2(30, 140), "nothing matches \"%s\" (⌫ to widen)" % picker_q, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color(1, 1, 1, 0.5))
+		return
+	var agents := list
 	var rows := int((r.size.y - 130) / 40)
 	var first: int = clamp(picker_i - rows / 2, 0, max(0, agents.size() - rows))
 	var y := r.position.y + 130
@@ -1243,9 +1306,11 @@ func _draw_picker(W: float, H: float) -> void:
 		if i == picker_i:
 			draw_rect(Rect2(r.position.x + 16, y - 28, r.size.x - 32, 38), Color(0.35, 0.7, 1.0, 0.3))
 		var st := str(a.get("status", ""))
-		draw_circle(Vector2(r.position.x + 36, y - 9), 8, Color(1, 0.3, 0.6) if st == "idle" else Color(0.5, 0.9, 1.0))
-		draw_string(font, Vector2(r.position.x + 56, y), str(a.name), HORIZONTAL_ALIGNMENT_LEFT, r.size.x * 0.5, 21, Color.WHITE)
-		draw_string(font, Vector2(r.position.x + r.size.x * 0.58, y), "%s  ·  %s" % [st, str(a.cwd).get_file()],
+		var dot := Color(1, 0.3, 0.6) if st == "idle" else (Color(0.45, 0.45, 0.55) if st == "asleep" else Color(0.5, 0.9, 1.0))
+		draw_circle(Vector2(r.position.x + 36, y - 9), 8, dot)
+		draw_string(font, Vector2(r.position.x + 56, y), str(a.name), HORIZONTAL_ALIGNMENT_LEFT, r.size.x * 0.5, 21,
+			Color(1, 1, 1, 0.55) if st == "asleep" else Color.WHITE)
+		draw_string(font, Vector2(r.position.x + r.size.x * 0.58, y), "%s  ·  %s  ·  %s" % [str(a.get("agent", "claude")), "sleeping" if st == "asleep" else st, str(a.cwd).get_file()],
 			HORIZONTAL_ALIGNMENT_LEFT, r.size.x * 0.4, 17, Color(1, 1, 1, 0.55))
 		y += 40
 
@@ -1466,6 +1531,8 @@ func _draw_help(W: float, H: float) -> void:
 		["⌘I", "bring in any Claude already running in the Cove"],
 		["⌘H", "pin the selected agent as home: lines typed with nothing selected go to it"],
 		["⌘⌫", "dismiss the selected bubble (stops its agent)"],
+		["C-.  C-,", "reader: pause / back a paragraph (answers step through on their own; they wait while you type)"],
+		["C-l  C-r  C-= C--", "reader: newest unread · replay what you missed · faster / slower"],
 		["⌘M", "music on/off: layers build as you type faster, keys play notes (one per 16th), sends drop, keep it up and it shifts up a gear"],
 		["⌘D", "voice on/off: talk while you type; a pause ends a phrase, which joins your line or goes out as a prompt"],
 		["⌘Z", "take back the last card you ran (within 30 s); the card comes back"],
@@ -1488,3 +1555,275 @@ func _draw_help(W: float, H: float) -> void:
 
 func _clip(s: String, n: int) -> String:
 	return s if s.length() <= n else s.substr(0, n - 1) + "…"
+
+
+# --- reader: answers step through themselves, a paragraph at a time ------------
+# From the research: smooth scrolling distracts more than discrete steps, and
+# taking away the look-back costs comprehension, so the panel holds one
+# paragraph at a fixed eye-line for a reading-time dwell, keeps the last one
+# above it, freezes while you type (you can't read and compose at once), and
+# brings back anything you typed through. With nothing selected it reads the
+# unread answers to you, oldest first, without ever changing where typing goes.
+const RD_WPM := [180, 250, 320, 400]
+var rd_wpm_i := 1
+var rd_job := ""             # whose answer the panel is reading
+var rd_auto := false         # reading the unread feed (nothing selected)
+var rd_text := ""
+var rd_chunks: PackedStringArray = []
+var rd_i := 0
+var rd_left := 0.0           # dwell left on this paragraph
+var rd_hit := false          # typing interrupted this paragraph
+var rd_done := false         # at the end, nothing missed (or replayed twice)
+var rd_paused := false
+var rd_hold_until := 0.0     # a manual scroll holds the reader still for a while
+var rd_seen := {}            # job id -> {paragraph index: true}
+var rd_replays := {}         # job id -> times the missed paragraphs came round again
+var rd_read := {}            # job id -> the text already read to the end (feed)
+var rd_place := false        # find the eye-line once the new text is laid out
+var rd_scroll := -1.0
+var send_t := -10.0
+
+
+func _reader_text(j: Dictionary) -> String:
+	if j.is_empty():
+		return ""
+	if j.get("status") == "cove" and str(j.get("live", "")) != "":
+		return str(j.live)
+	var h: Array = j.get("history", [])
+	for i in range(h.size() - 1, -1, -1):
+		if h[i].role != "you":
+			return str(h[i].text)
+		break  # the newest entry is a question still waiting for its answer
+	return ""
+
+
+func _chunks(t: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	var cur := ""
+	var code := false
+	for line in t.split("\n"):
+		if line.strip_edges().begins_with("```"):
+			code = not code
+			cur += line + "\n"
+			if not code:
+				out.append(cur.rstrip("\n"))
+				cur = ""
+			continue
+		if not code and line.strip_edges() == "":
+			if cur.strip_edges() != "":
+				out.append(cur.rstrip("\n"))
+			cur = ""
+			continue
+		cur += line + "\n"
+		# a long list or paragraph is cut at a line end, about 60 words a step
+		if not code and cur.split(" ", false).size() > 60:
+			out.append(cur.rstrip("\n"))
+			cur = ""
+	if cur.strip_edges() != "":
+		out.append(cur.rstrip("\n"))
+	return out
+
+
+func _dwell(c: String) -> float:
+	var words := c.split(" ", false).size()
+	var d: float = clamp(0.3 + words / (RD_WPM[rd_wpm_i] / 60.0), 1.5, 8.0)
+	if c.begins_with("```"):
+		return d * 1.5
+	return d * (1.3 if _re_hl_any.search(c) != null else 0.8)
+
+
+func _reader_open(id: String) -> void:
+	rd_job = id
+	rd_auto = selected == ""
+	rd_text = _reader_text(_job(id))
+	rd_chunks = _chunks(rd_text)
+	rd_done = false
+	rd_hit = false
+	var s: Dictionary = rd_seen.get(id, {})
+	rd_i = 0
+	while rd_i < rd_chunks.size() and s.has(rd_i):
+		rd_i += 1
+	if rd_i >= rd_chunks.size():  # read already: show the end, still, with C-, to go back
+		rd_i = max(0, rd_chunks.size() - 1)
+		rd_done = true
+	rd_left = _dwell(rd_chunks[rd_i]) if rd_chunks.size() > 0 else 0.0
+	_show_answer()
+
+
+func _reader_feed_pick() -> String:
+	if rd_auto and rd_job != "" and not rd_done and not _job(rd_job).is_empty():
+		return rd_job
+	var best := {}
+	for x in jobs:
+		if x.status in ["done", "cove"] and not _is_seen(x):
+			var t := _reader_text(x)
+			if t != "" and str(rd_read.get(x.id, "")) != t and (best.is_empty() or float(x.updated) < float(best.updated)):
+				best = x
+	return "" if best.is_empty() else str(best.id)
+
+
+func _reader_tick(dt: float) -> void:
+	var want := selected if selected != "" else _reader_feed_pick()
+	if want != rd_job:
+		_reader_open(want)
+	if rd_job == "":
+		return
+	# the answer grew (a Cove agent kept going) or was replaced
+	var t := _reader_text(_job(rd_job))
+	if t != rd_text:
+		var grew := rd_text != "" and t.begins_with(rd_text)
+		var old_n := rd_chunks.size()
+		rd_text = t
+		rd_chunks = _chunks(t)
+		if not grew:
+			rd_seen.erase(rd_job)
+			rd_replays.erase(rd_job)
+			rd_i = 0
+			rd_done = false
+		elif rd_done and rd_chunks.size() > old_n:
+			rd_i = old_n - 1 if old_n > 0 else 0
+			rd_done = false
+		rd_i = clamp(rd_i, 0, max(0, rd_chunks.size() - 1))
+		rd_left = _dwell(rd_chunks[rd_i]) if rd_chunks.size() > 0 else 0.0
+		_show_answer()
+	if rd_paused or rd_done or rd_chunks.is_empty():
+		return
+	var now := _now()
+	if now < rd_hold_until:
+		return
+	var after_send := now - send_t < 3.0   # ⏎ is a breakpoint: keep going a moment
+	if not after_send and now - last_key < 1.0:
+		rd_hit = true                       # typing: freeze, and count it as missed
+		return
+	if not after_send and now - last_key < 1.5:
+		return
+	if rd_hit:
+		rd_left = max(rd_left, 1.5)
+	rd_left -= dt
+	if rd_left > 0.0:
+		return
+	if not rd_hit:
+		if not rd_seen.has(rd_job):
+			rd_seen[rd_job] = {}
+		rd_seen[rd_job][rd_i] = true
+	_reader_step(1)
+
+
+func _reader_step(d: int) -> void:
+	var n := rd_chunks.size()
+	if n == 0:
+		return
+	var s: Dictionary = rd_seen.get(rd_job, {})
+	if d < 0:
+		rd_i = max(0, rd_i - 1)
+		rd_done = false
+	elif rd_i + 1 < n:
+		rd_i += 1
+	else:
+		var miss := -1
+		for i in n:
+			if not s.has(i):
+				miss = i
+				break
+		var reps := int(rd_replays.get(rd_job, 0))
+		if miss >= 0 and reps < 2:
+			rd_replays[rd_job] = reps + 1
+			rd_i = miss
+			_pop("↺ what you missed", 30)
+		else:
+			rd_done = true
+			if rd_auto:  # finished: the feed moves on to the next unread answer
+				var j := _job(rd_job)
+				rd_read[rd_job] = rd_text
+				if not j.is_empty():
+					seen[rd_job] = j.updated
+			_show_answer()
+			return
+	rd_hit = false
+	rd_left = _dwell(rd_chunks[rd_i])
+	_show_answer()
+
+
+func _reader_render() -> String:
+	# the answer being read: done paragraphs dim, the current one marked and
+	# lit, the ones to come faint (there to read ahead, not to compete)
+	var o := ""
+	var s: Dictionary = rd_seen.get(rd_job, {})
+	for i in rd_chunks.size():
+		var body := _md(rd_chunks[i])
+		if i == rd_i and not rd_done:
+			o += "[bgcolor=#1b2340][color=#ffcc66]▸[/color] " + body + "[/bgcolor]\n\n"
+		elif i == rd_i:
+			o += "[color=#ffcc66]▸[/color] " + body + "\n\n"
+		elif i < rd_i or s.has(i):
+			o += "[color=#ffffffb0]" + body + "[/color]\n\n"
+		else:
+			o += "[color=#ffffff70]" + body + "[/color]\n\n"
+	rd_place = true
+	return o
+
+
+func _reader_place(dt: float) -> void:
+	var sb := answer.get_v_scroll_bar()
+	if rd_place and answer.is_finished():
+		rd_place = false
+		var at := answer.get_parsed_text().find("▸")
+		if at >= 0:
+			rd_scroll = max(0.0, answer.get_line_offset(answer.get_character_line(at)) - answer.size.y * 0.28)
+	if rd_scroll >= 0.0:  # glide there (ease-out, ~180 ms), then stay still
+		sb.value = lerp(sb.value, rd_scroll, 1.0 - exp(-dt / 0.06))
+		if absf(sb.value - rd_scroll) < 1.0:
+			sb.value = rd_scroll
+			rd_scroll = -1.0
+
+
+func _reader_key(k: Key) -> bool:
+	match k:
+		KEY_PERIOD:
+			rd_paused = not rd_paused
+			_pop("⏸ reading paused" if rd_paused else "▶ reading", 30)
+		KEY_COMMA:
+			_reader_step(-1)
+		KEY_L:  # jump to the newest unread paragraph
+			var s: Dictionary = rd_seen.get(rd_job, {})
+			for i in range(rd_chunks.size() - 1, -1, -1):
+				if not s.has(i):
+					rd_i = i
+					break
+			rd_done = false
+			rd_left = _dwell(rd_chunks[rd_i]) if rd_chunks.size() > 0 else 0.0
+			_show_answer()
+		KEY_R:  # the missed ones again, now
+			rd_replays[rd_job] = 0
+			rd_i = rd_chunks.size() - 1
+			_reader_step(1)
+		KEY_EQUAL:
+			rd_wpm_i = min(rd_wpm_i + 1, RD_WPM.size() - 1)
+			_pop("%d wpm" % RD_WPM[rd_wpm_i], 30)
+		KEY_MINUS:
+			rd_wpm_i = max(rd_wpm_i - 1, 0)
+			_pop("%d wpm" % RD_WPM[rd_wpm_i], 30)
+		_:
+			return false
+	return true
+
+
+# Sparse highlighting (signalling helps what's marked and costs what isn't, so
+# only outcomes, problems, open questions, numbers and paths get colour).
+var _re_hl_good := RegEx.create_from_string("(?i)\\b(fixed|done|passes|passed|works|merged|pushed|published|landed)\\b")
+var _re_hl_bad := RegEx.create_from_string("(?i)\\b(fail|failed|fails|failing|error|errors|broken|blocked|crash|crashed|crashes|missing|wrong)\\b")
+var _re_hl_warn := RegEx.create_from_string("\\b(needs?|todo|TODO|warning|can't|won't|cannot|unsure|untested|haven't)\\b")
+var _re_hl_num := RegEx.create_from_string("\\b(\\d+(?:\\.\\d+)?(?:\\s?(?:%|ms\\b|s\\b|MB\\b|GB\\b|KB\\b|×|x\\b|wpm\\b|bpm\\b|Hz\\b|kHz\\b|dB\\b|min\\b|h\\b)))")
+var _re_hl_path := RegEx.create_from_string("(?<![\\w/=#])((?:~|\\.{1,2})?/?[\\w.-]+/[\\w./-]*\\.\\w+(?::\\d+)?|[\\w-]+\\.(?:py|gd|md|json|ts|js|rs|lean|sh|toml|yaml|yml|swift|c|h)(?::\\d+)?)\\b")
+var _re_hl_q := RegEx.create_from_string("(?m)^(.*\\?)[ \\t]*$")
+var _re_hl_any := RegEx.create_from_string("(?i)\\b(fixed|done|passe[sd]|works|fail\\w*|error|broken|blocked|needs?|todo|can't|won't)\\b|\\d+\\s?%|\\?\\s*$")
+
+
+func _hl_prose(t: String) -> String:
+	t = _re_hl_num.sub(t, "[color=#ffb070]$1[/color]", true)
+	t = _re_hl_path.sub(t, "[color=#9fe0ff]$1[/color]", true)
+	t = _re_hl_good.sub(t, "[color=#7dff9b]$1[/color]", true)
+	t = _re_hl_bad.sub(t, "[color=#ff7a8a]$1[/color]", true)
+	t = _re_hl_warn.sub(t, "[color=#ffcc66]$1[/color]", true)
+	t = _re_hl_q.sub(t, "[color=#ffcc66]▌[/color]$1", true)
+	return t

@@ -42,15 +42,16 @@ MAX_RUNNING = int(os.environ.get("HYPERDRIVE_MAX", "6"))
 AGENT = os.path.expanduser("~/.local/bin/agent-profile")
 TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
 JOB_PROMPT = ("You are one of many parallel agents in Hyperdrive, a fast console for a hyper, "
-              "fast-thinking programmer. Lead with the answer in at most 5 short lines, then "
+              "fast-thinking programmer. Your first line is the outcome in at most 15 words. "
+              "Lead with the answer in at most 5 short lines, then "
               "details if they matter. You are read-only: you cannot edit files or run commands. "
               "Research and look things up when it helps; cite links.")
 
 BUILD_PROMPT = ("You are one of many parallel agents in Hyperdrive, a fast console for a hyper, "
                 "fast-thinking programmer. Do the task for real in this project: edit files, run "
                 "builds and tests. Nobody can answer questions mid-turn, so make reasonable calls "
-                "and say what you assumed. End with at most 5 short lines: what changed, what you "
-                "checked, what is left.")
+                "and say what you assumed. Your final message starts with the outcome in at most "
+                "15 words, then at most 5 short lines: what changed, what you checked, what is left.")
 PROFILES = [os.path.expanduser("~/.claude")] + sorted(
     glob.glob(os.path.expanduser("~/.local/share/vibux/agent-profiles/claude/*")))
 
@@ -299,8 +300,8 @@ def termling_ok(j):
             return "can't read the Cove's state"
         if panes.get(int(j["pane"])) != want:
             return "its termling is gone (pane %s is now something else)" % j["pane"]
-    if session_state(j.get("session"))[0] is None:
-        return "its Claude isn't running in the termling any more"
+    if agent_state(j)[0] is None:
+        return "its agent isn't running in the termling any more"
     return ""
 
 
@@ -312,6 +313,33 @@ def tell_termling(j, text):
             j["history"].append({"role": "agent", "text": "not sent: %s. ⌘P brings the conversation back here." % bad})
             j["updated"] = time.time()
         return
+    if agent_state(j)[0] == "asleep":
+        threading.Thread(target=wake_then_tell, args=(j, text), daemon=True).start()
+        return
+    _type_into(j, text)
+
+
+def wake_then_tell(j, text):
+    """A parked termling wakes on a key (cove-wake.py resumes the same
+    conversation). Wait until its agent is up, then type."""
+    with lock:
+        j["history"].append({"role": "agent", "text": "waking it up in the Cove…"})
+        j["updated"] = time.time()
+    kitten("send-text", "--match", "id:%d" % j["pane"], " ")
+    for _ in range(60):
+        time.sleep(1.0)
+        if agent_state(j)[0] in ("busy", "idle"):
+            break
+    else:
+        with lock:
+            j["history"].append({"role": "agent", "text": "not sent: it didn't wake within a minute."})
+            j["updated"] = time.time()
+        return
+    time.sleep(3.0)  # let the TUI finish drawing before it gets keys
+    _type_into(j, text)
+
+
+def _type_into(j, text):
     try:
         # Text and Enter in one write reads as a paste, and Claude Code turns a pasted
         # Enter into a newline: the prompt sat in the box and the next one piled on.
@@ -320,7 +348,7 @@ def tell_termling(j, text):
         time.sleep(0.5)
         kitten("send-text", "--match", "id:%d" % j["pane"], "\r")
         with lock:
-            busy = session_state(j.get("session"))[0] == "busy"
+            busy = agent_state(j)[0] == "busy"
             j["history"].append({"role": "you", "text": text + ("   (delivered: it's mid-turn, so Claude queued it "
                                  "and reads it as soon as it can)" if busy else "   (delivered to the Cove)")})
             j["updated"] = time.time()
@@ -380,6 +408,107 @@ def last_reply(sid):
     return ""
 
 
+CODEX_SESSIONS = os.path.expanduser("~/.codex/sessions")
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def ps_rows():
+    rows = {}
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True,
+                         text=True, timeout=10).stdout
+    for line in out.splitlines():
+        a = line.split(None, 2)
+        if len(a) >= 2:
+            rows[int(a[0])] = (int(a[1]), a[2] if len(a) > 2 else "")
+    return rows
+
+
+def cove_session_of(pid, rows):
+    """The abduco session (cove-N) holding pid, walking up the process tree."""
+    for _ in range(20):
+        if pid not in rows:
+            return None
+        ppid, cmd = rows[pid]
+        m = re.search(r"abduco .*?(cove-\d+)", cmd)
+        if m:
+            return m.group(1)
+        pid = ppid
+    return None
+
+
+def is_codex(cmd):
+    head = cmd.split(" ", 1)[0]
+    return os.path.basename(head) == "codex" and "app-server" not in cmd
+
+
+def _tail(path, n=300_000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - n))
+            return f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def codex_rollout(sid):
+    path = transcripts.get(("codex", sid))
+    if path and os.path.exists(path):
+        return path
+    hits = glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "rollout-*-%s.jsonl" % sid))
+    if not hits:
+        return ""
+    path = transcripts[("codex", sid)] = max(hits, key=os.path.getmtime)
+    return path
+
+
+def codex_busy(sid):
+    """Codex logs task_started / task_complete around each turn."""
+    path = codex_rollout(sid)
+    for line in reversed(_tail(path, 200_000) if path else []):
+        if '"task_complete"' in line or '"turn_aborted"' in line:
+            return False
+        if '"task_started"' in line:
+            return time.time() - os.path.getmtime(path) < 900
+    return False
+
+
+def codex_reply(sid):
+    path = codex_rollout(sid)
+    for line in reversed(_tail(path) if path else []):
+        if '"role":"assistant"' not in line:
+            continue
+        try:
+            p = json.loads(line).get("payload") or {}
+        except ValueError:
+            continue
+        text = "\n".join(c.get("text", "") for c in p.get("content") or [] if c.get("type") == "output_text").strip()
+        if text:
+            return text
+    return ""
+
+
+def agent_state(j, rows=None):
+    """("busy" | "idle" | "asleep", pid) for a Cove job's agent, else (None, 0).
+    asleep: the Cove parked it (cove-wake.py holds its place); a key wakes it."""
+    sid, agent = j.get("session"), j.get("agent", "claude")
+    if agent == "claude":
+        st, pid = session_state(sid)
+        if st:
+            return st, pid
+    rows = rows if rows is not None else ps_rows()
+    want = j.get("cove_session")
+    for pid, (_, cmd) in rows.items():
+        if agent == "codex" and is_codex(cmd) and cove_session_of(pid, rows) == want:
+            return ("busy" if codex_busy(sid) else "idle"), pid
+        if "cove-wake.py" in cmd and sid in cmd:
+            return "asleep", 0
+    return None, 0
+
+
+def reply_of(j):
+    return codex_reply(j["session"]) if j.get("agent") == "codex" else last_reply(j["session"])
+
+
 def pull_back(j, pid):
     """Close the job's Claude in the Cove and carry on headless here."""
     try:
@@ -414,28 +543,11 @@ def pull_back(j, pid):
 
 
 def cove_agents():
-    """Every Claude running in a Cove termling on this machine: walk each live
-    Claude up the process tree to the abduco session that holds it (cove-N),
-    then find that termling in the Cove's state for its pane and name."""
-    rows = {}
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True,
-                         text=True, timeout=10).stdout
-    for line in out.splitlines():
-        a = line.split(None, 2)
-        if len(a) >= 2:
-            rows[int(a[0])] = (int(a[1]), a[2] if len(a) > 2 else "")
-
-    def cove_session(pid):
-        for _ in range(20):
-            if pid not in rows:
-                return None
-            ppid, cmd = rows[pid]
-            m = re.search(r"abduco .*?(cove-\d+)", cmd)
-            if m:
-                return m.group(1)
-            pid = ppid
-        return None
-
+    """Every agent in a Cove termling on this machine: live Claudes (from their
+    session files), live Codexes, and parked ones (cove-wake.py holding a
+    conversation until a key wakes it). Each is walked up the process tree to
+    the abduco session (cove-N) that holds it, then matched to its termling."""
+    rows = ps_rows()
     try:
         with open(os.path.join(os.path.dirname(DIR), "state.json")) as f:
             terms = {t.get("session"): t for t in json.load(f).get("terminals", [])}
@@ -443,7 +555,18 @@ def cove_agents():
         terms = {}
     with lock:
         taken = {j.get("session") for j in jobs.values() if j.get("status") == "cove"}
-    found = []
+    found, seen = [], set()
+
+    def add(sid, agent, cs, status, cwd, name, updated):
+        t = terms.get(cs)
+        if not t or not sid or sid in taken or sid in seen:
+            return
+        seen.add(sid)
+        cwd = cwd or t.get("cwd", "")
+        found.append({"sid": sid, "agent": agent, "pane": int(t.get("pane_id") or t.get("id")), "cove_session": cs,
+                      "name": t.get("name") or name or "%s · %s" % (agent, os.path.basename(cwd.rstrip("/")) or "~"), "cwd": cwd,
+                      "status": status, "updated": updated})
+
     for d in PROFILES:
         for fpath in glob.glob(os.path.join(d, "sessions", "*.json")):
             try:
@@ -451,18 +574,29 @@ def cove_agents():
                     r = json.load(fh)
             except (OSError, ValueError):
                 continue
-            pid, sid = int(r.get("pid") or 0), r.get("sessionId")
-            if pid not in rows or not sid or sid in taken:
-                continue
-            cs = cove_session(pid)
-            t = terms.get(cs)
-            if not t:
-                continue
-            found.append({"sid": sid, "pane": int(t.get("pane_id") or t.get("id")), "cove_session": cs,
-                          "name": t.get("name") or r.get("name") or os.path.basename(r.get("cwd", "")),
-                          "cwd": r.get("cwd", ""), "status": r.get("status", ""),
-                          "updated": float(r.get("updatedAt") or 0) / 1000.0})
-    found.sort(key=lambda x: -x["updated"])
+            pid = int(r.get("pid") or 0)
+            if pid in rows:
+                add(r.get("sessionId"), "claude", cove_session_of(pid, rows), r.get("status", ""),
+                    r.get("cwd", ""), r.get("name"), float(r.get("updatedAt") or 0) / 1000.0)
+    for pid, (_, cmd) in rows.items():
+        if "cove-wake.py" in cmd:
+            m = re.search(r"cove-wake\.py (\w+) (%s)" % UUID, cmd)
+            if m:
+                snap = "/tmp/cove/sleep/%s.ansi" % m.group(2)
+                add(m.group(2), m.group(1), cove_session_of(pid, rows), "asleep", "", "",
+                    os.path.getmtime(snap) if os.path.exists(snap) else 0.0)
+        elif is_codex(cmd):
+            m = re.search(UUID, cmd)
+            sid = m.group(0) if m else ""
+            if not sid:  # a fresh codex: its open rollout names the session
+                out = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=5).stdout
+                m = re.search(r"rollout-.*-(%s)\.jsonl" % UUID, out)
+                sid = m.group(1) if m else ""
+            path = codex_rollout(sid) if sid else ""
+            add(sid, "codex", cove_session_of(pid, rows), "busy" if sid and codex_busy(sid) else "idle", "", "",
+                os.path.getmtime(path) if path else 0.0)
+    # live first (most recent on top), then the parked ones
+    found.sort(key=lambda x: (x["status"] == "asleep", -x["updated"]))
     return found
 
 
@@ -476,7 +610,7 @@ def adopt(req):
         jid = uuid.uuid4().hex[:6]
         jobs[jid] = {"id": jid, "title": str(req.get("name") or "agent")[:40], "status": "cove",
                      "cove": "starting", "cove_since": now, "session": sid, "pane": int(req.get("pane")),
-                     "cwd": req.get("cwd") or "", "adopted": True, "cove_session": req.get("cove_session"), "mode": "build", "answer": "",
+                     "cwd": req.get("cwd") or "", "adopted": True, "agent": req.get("agent") or "claude", "cove_session": req.get("cove_session"), "mode": "build", "answer": "",
                      "created": now, "updated": now, "verdict": None,
                      "history": [{"role": "agent", "text": "← brought in from the Cove. It keeps running "
                                   "there; type here to talk to it, ⌘P to pull it fully in."}]}
@@ -616,10 +750,10 @@ def watch_cove():
             with lock:
                 cj = [j for j in jobs.values() if j.get("status") == "cove" and j.get("session")]
             for j in cj:
-                st, pid = session_state(j["session"])
+                st, pid = agent_state(j)
                 if st is None:
                     st = "starting" if time.time() - j.get("cove_since", 0) < 30 else "gone"
-                live = last_reply(j["session"])
+                live = reply_of(j)
                 with lock:
                     changed = st != j.get("cove") or bool(live and live != j.get("live"))
                     j["cove"] = st
@@ -627,7 +761,7 @@ def watch_cove():
                         j["live"] = live
                     if changed:
                         j["updated"] = time.time()
-                    pull = bool(j.get("pull")) and st in ("idle", "gone")
+                    pull = bool(j.get("pull")) and st in ("idle", "gone", "asleep")
                 if changed:
                     save()
                 if pull:
@@ -830,7 +964,11 @@ def handle(req):
     elif kind == "pull_back":
         with lock:
             j = jobs.get(req.get("id"))
-            if j and j.get("status") == "cove":
+            if j and j.get("status") == "cove" and j.get("agent") == "codex":
+                j["history"].append({"role": "agent", "text": "a Codex agent stays in the Cove: "
+                                     "it can't carry on here as a headless Claude. Type here to talk to it."})
+                j["updated"] = time.time()
+            elif j and j.get("status") == "cove":
                 j["pull"] = True  # the Cove watcher brings it back once it's idle
     elif kind == "verdict":
         retry = None
