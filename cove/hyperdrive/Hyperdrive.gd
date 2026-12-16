@@ -45,6 +45,9 @@ var input := ""
 var cur := 0                   # caret index into input
 var kill_ring := ""
 var line_gen := 0
+var card_order := "typed"     # C-t: "typed" (oldest on top) or "decoded" (ready ones on top, in the order they finished)
+var top_pid := ""             # the card on top, which ⏎ acts on
+var top_at := 0.0             # when it became the top (⏎ waits a moment after any change)
 var card_off := 0             # first of the scrolling cards (the top one, which ⏎ acts on, never scrolls)
 var card_pan := 0.0           # trackpad travel not yet a whole card
 var cards_rect := Rect2()
@@ -681,6 +684,10 @@ func _emacs(k: Key) -> bool:
 		KEY_G: _escape()
 		KEY_N: _select(1)
 		KEY_P: _select(-1)
+		KEY_T:
+			card_order = "decoded" if card_order == "typed" else "typed"
+			card_off = 0
+			_pop("order: " + ("the order they finished decoding" if card_order == "decoded" else "the order you typed them"), 30)
 		KEY_V:
 			answer.get_v_scroll_bar().value += 200
 			rd_hold_until = _now() + 6.0
@@ -705,7 +712,7 @@ func _escape() -> void:
 		_set_input("")
 		images.clear()
 	elif not pending.is_empty():
-		_send({"kind": "reject", "pid": pending[0].pid})
+		_send({"kind": "reject", "pid": _top().pid})  # the card on top, as shown
 	else:
 		selected = ""
 		_show_answer()
@@ -725,15 +732,56 @@ func _paste() -> void:
 		_type(ch)
 
 
+func _ordered() -> Array:
+	# Both orders are stable: the top only changes when you act on it (or, with
+	# nothing ready, when the first card finishes), and a card that finishes
+	# decoding goes after the ready ones, never ahead of them.
+	var base: Array = pending
+	if card_order == "decoded":
+		var ready: Array = []
+		var rest: Array = []
+		for p in pending:
+			if p.status == "ready":
+				ready.append(p)
+			else:
+				rest.append(p)
+		ready.sort_custom(func(a, b): return float(ready_at.get(a.pid, 0.0)) < float(ready_at.get(b.pid, 0.0)))
+		base = ready + rest
+	# switched to a project (a tile selected): its cards come first, in the same order
+	if selected == "":
+		return base
+	var sj := _job(selected)
+	var folder := str(sj.get("dir", sj.get("cwd", "")))
+	var mine: Array = []
+	var others: Array = []
+	for p in base:
+		var hit: bool = str(p.get("target", "")) == selected or (folder != "" and str(p.get("dir", "")) == folder)
+		if hit:
+			mine.append(p)
+		else:
+			others.append(p)
+	return mine + others
+
+
+func _top() -> Dictionary:
+	var o := _ordered()
+	var t: Dictionary = o[0] if not o.is_empty() else {}
+	var id := str(t.get("pid", ""))
+	if id != top_pid:
+		top_pid = id
+		top_at = _now()
+	return t
+
+
 func _top_ready() -> Dictionary:
-	# The card ⏎ would run: only once it has been on screen a moment, so a fast
-	# double ⏎ can't run something never seen.
-	for p in pending:
-		if p.status == "ready":
-			if _now() - float(ready_at.get(p.pid, _now())) < 0.35:
-				return {}
-			return p
-	return {}
+	# The card ⏎ runs is always the one on top, and only once it has been on
+	# top, and ready, for a moment: a fast double ⏎ can't run something unseen.
+	var p := _top()
+	if p.is_empty() or p.status != "ready":
+		return {}
+	if _now() - max(float(ready_at.get(p.pid, _now())), top_at) < 0.35:
+		return {}
+	return p
 
 
 func _verdict(good: bool) -> void:
@@ -1131,7 +1179,7 @@ func _draw() -> void:
 		draw_string(font, Vector2(28, hy + 18), "● " + live + ("" if live.ends_with("…") else " …"), HORIZONTAL_ALIGNMENT_LEFT, W - 380, 18,
 			Color(1.0, 0.6, 0.8))
 	else:
-		_prompts(Vector2(28, hy), _hint(), 17, W - 340)
+		_prompts(Vector2(28, hy), _hint(), 17, W - 700)
 	_keycap(Vector2(W - 330, hy), "⌘/", 15)
 	draw_string(font, Vector2(W - 290, hy + 18), "all keys", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, C_DIM)
 
@@ -1139,11 +1187,15 @@ func _draw() -> void:
 	var y := hy + 46
 	var y0 := y
 	card_off = clamp(card_off, 0, max(0, pending.size() - 1 - CARDS_SHOWN))
+	var ord := _ordered()
+	_top()
 	var rows: Array = []
-	if not pending.is_empty():
-		rows.append(pending[0])  # pinned: it's the one ⏎ runs
-		for i in range(1 + card_off, min(pending.size(), 1 + card_off + CARDS_SHOWN)):
-			rows.append(pending[i])
+	if not ord.is_empty():
+		rows.append(ord[0])  # pinned: it's the one ⏎ runs
+		for i in range(1 + card_off, min(ord.size(), 1 + card_off + CARDS_SHOWN)):
+			rows.append(ord[i])
+		var otxt := "order: " + card_order + (" · project first" if selected != "" else "") + " · C-t"
+		draw_string(mono, Vector2(W - 680, hy + 18), otxt, HORIZONTAL_ALIGNMENT_RIGHT, 330, 14, Color(1, 1, 1, 0.45))
 	var shown := 0
 	for p in rows:
 		var first := shown == 0
@@ -1435,14 +1487,15 @@ func _voice_phrase(text: String) -> void:
 
 
 func _autorun(build: bool) -> void:
-	# ⏎ (or ⌘⏎) while the top card is still decoding: run it the moment it's ready.
-	for p in pending:
-		if p.status == "decoding" and not auto_sent.has(p.pid):
-			auto_sent[p.pid] = true
-			_send({"kind": "autorun", "pid": p.pid, "flip": build})
-			_pop("▶ RUNS WHEN READY" + (" (FLIPPED)" if build else ""), 40)
-			_burst()
-			return
+	# ⏎ (or ⌘⏎) while the top card is still decoding: run it the moment it's
+	# ready. Only the top card: never one further down.
+	var p := _top()
+	if p.is_empty() or p.status != "decoding" or auto_sent.has(p.pid):
+		return
+	auto_sent[p.pid] = true
+	_send({"kind": "autorun", "pid": p.pid, "flip": build})
+	_pop("▶ RUNS WHEN READY" + (" (FLIPPED)" if build else ""), 40)
+	_burst()
 
 
 func _draw_decoding(p: Dictionary, card: Rect2, first: bool) -> void:
@@ -1481,7 +1534,7 @@ const WIN_FILE := DIR + "/window.json"
 func _save_window(force: bool) -> void:
 	var w := get_window()
 	var d := {"screen": w.current_screen, "pos": [w.position.x, w.position.y], "size": [w.size.x, w.size.y],
-		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on, "sampling": sampling}
+		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on, "sampling": sampling, "order": card_order}
 	var js := JSON.stringify(d)
 	if js == win_saved and not force:
 		return
@@ -1508,6 +1561,7 @@ func _restore_window() -> bool:
 	home = str(d.get("home", ""))
 	music_on = bool(d.get("music", false))
 	sampling = bool(d.get("sampling", true))
+	card_order = "decoded" if str(d.get("order", "typed")) == "decoded" else "typed"
 	if bool(d.get("full", false)):
 		w.mode = Window.MODE_FULLSCREEN
 	return true
@@ -1550,6 +1604,8 @@ func _hint() -> Array:
 		var to := "a new agent" if tid == "" else _clip(str(_job(tid).get("title", "?")), 24)
 		return [["⏎", "send to " + to], ["esc", "clear"], ["C-k C-w", "kill"], ["C-a C-e", "ends"]]
 	var p := _top_ready()
+	if p.is_empty() and not pending.is_empty() and _top().status == "ready":
+		return [["", "a new card on top…"], ["", "⏎ in a moment"]]
 	if p.is_empty() and not pending.is_empty():
 		return [["", "decoding…"], ["⏎", "run it the moment it's ready"], ["⌘⏎", "run it flipped"], ["", "keep typing the next thing"]]
 	if not p.is_empty():
@@ -1634,6 +1690,7 @@ func _draw_help(W: float, H: float) -> void:
 		["⌘I", "bring in any Claude already running in the Cove"],
 		["⌘H", "pin the selected agent as home: lines typed with nothing selected go to it"],
 		["⌘⌫", "dismiss the selected bubble (stops its agent)"],
+		["C-t", "card order: the order you typed them, or the order they finished decoding (the top card, which ⏎ runs, never moves under you)"],
 		["C-.  C-,", "reader: pause / back a paragraph (answers step through on their own; they wait while you type)"],
 		["C-l  C-r  C-= C--", "reader: newest unread · replay what you missed · faster / slower"],
 		["⌘⇧M", "your voice in the music on/off: grains of your passing takes, in key, on the beat"],
