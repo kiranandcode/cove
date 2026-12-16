@@ -35,6 +35,12 @@ Each line goes through three steps.
    read. Build agents edit and run things, in auto permission mode, in the
    card's folder. Six run at once; the rest queue.
 
+Cards are listed in the order you typed them, or (C-t) in the order they
+finished decoding; with a tile selected, that project's cards come first.
+Either way the card on top is the one Enter runs, Esc drops and ⌘Enter
+flips, and it only changes when you act; when it does change, Enter waits a
+moment before running the new one.
+
 A line's target is fixed at its first key: a new agent, the selected tile,
 or your home agent (⌘H). The decoder may suggest that a line was meant for
 another agent, but it never re-routes one. ⌘Z takes back the last thing you
@@ -118,6 +124,7 @@ file paths. Agents are asked to put the outcome in their first line.
 | ⌘Z | undo the last run |
 | ⌘⌫ | dismiss the selected tile |
 | ⌘F, ⌘= ⌘- | full screen, size |
+| C-t | order cards as typed, or as they finished decoding |
 | C-. C-, | pause the reader, back a paragraph |
 | C-l C-r | newest unread paragraph, replay what you missed |
 | C-= C-- | read faster, slower |
