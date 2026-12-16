@@ -44,7 +44,12 @@ var key_t := 0.0               # when the last character landed (it pops in)
 var input := ""
 var cur := 0                   # caret index into input
 var kill_ring := ""
-var line_gen := 0             # bumps each time a line is sent or cleared
+var line_gen := 0
+var card_off := 0             # first of the scrolling cards (the top one, which ⏎ acts on, never scrolls)
+var card_pan := 0.0           # trackpad travel not yet a whole card
+var cards_rect := Rect2()
+var answer_rect := Rect2()
+const CARDS_SHOWN := 3        # cards under the pinned top one             # bumps each time a line is sent or cleared
 var voice_want := false       # ⌘D: at home through the voice-training helper, away by dictation
 var voice_home: Node          # Voice.gd
 var sampling := true          # ⌘⇧M: your passing takes as grains in the music
@@ -591,6 +596,11 @@ func _unhandled_input(e: InputEvent) -> void:
 			_:
 				if e.unicode >= 32 and not e.alt_pressed:
 					_type(char(e.unicode))
+	elif e is InputEventMouseButton and e.pressed and e.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
+		var d: float = (-1.0 if e.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0) * max(e.factor, 1.0)
+		_scroll_at(e.position - position, d * 40.0)
+	elif e is InputEventPanGesture:  # trackpad two-finger scroll
+		_scroll_at(e.position - position, e.delta.y * 18.0)
 	elif e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
 		if e.pressed:
 			for id in bubble_pos:
@@ -602,6 +612,20 @@ func _unhandled_input(e: InputEvent) -> void:
 		drag_from = DisplayServer.mouse_get_position() - DisplayServer.window_get_position()
 	elif e is InputEventMouseMotion and dragging:
 		DisplayServer.window_set_position(DisplayServer.mouse_get_position() - drag_from)
+
+
+func _scroll_at(at: Vector2, px: float) -> void:
+	# The wheel or trackpad scrolls whatever is under the pointer: the answer
+	# (and holds the reader still a while), or the cards under the pinned one.
+	if answer_rect.has_point(at):
+		answer.get_v_scroll_bar().value += px
+		rd_hold_until = _now() + 6.0
+		rd_scroll = -1.0
+	elif cards_rect.has_point(at) and pending.size() > 1 + CARDS_SHOWN:
+		card_pan += px
+		while absf(card_pan) >= 40.0:
+			card_off = clamp(card_off + (1 if card_pan > 0 else -1), 0, pending.size() - 1 - CARDS_SHOWN)
+			card_pan -= 40.0 * signf(card_pan)
 
 
 # --- line editing (Emacs keys) -------------------------------------------------
@@ -1113,11 +1137,19 @@ func _draw() -> void:
 
 	# --- decoded cards
 	var y := hy + 46
+	var y0 := y
+	card_off = clamp(card_off, 0, max(0, pending.size() - 1 - CARDS_SHOWN))
+	var rows: Array = []
+	if not pending.is_empty():
+		rows.append(pending[0])  # pinned: it's the one ⏎ runs
+		for i in range(1 + card_off, min(pending.size(), 1 + card_off + CARDS_SHOWN)):
+			rows.append(pending[i])
 	var shown := 0
-	for p in pending:
-		if shown >= 2:
-			break
+	for p in rows:
 		var first := shown == 0
+		if shown == 1 and card_off > 0:
+			draw_string(font, Vector2(30, y + 2), "↑ %d more above (scroll)" % card_off, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, C_DIM)
+			y += 18
 		var card := Rect2(24, y, W - 190, 44)
 		var dec: bool = p.status == "decoding"
 		var stripe := (Color.from_hsv(fmod(hue + t * 0.5, 1.0), 0.6, 1.0) if dec else ink)
@@ -1140,9 +1172,11 @@ func _draw() -> void:
 			_rbox(Rect2(card.position, Vector2(5, card.size.y)), C_BUILD if p.get("kind") == "build" else C_RUN, 3)
 		y += 52
 		shown += 1
-	if pending.size() > 2:
-		draw_string(font, Vector2(30, y + 14), "+%d more cards" % (pending.size() - 2), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_DIM)
+	var below := pending.size() - 1 - card_off - CARDS_SHOWN
+	if below > 0:
+		draw_string(font, Vector2(30, y + 14), "↓ %d more cards (scroll here)" % below, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_DIM)
 		y += 26
+	cards_rect = Rect2(0, y0, W, y - y0)
 	layout_top = lerp(layout_top, y + 6.0, 0.25)  # slides, rather than jumps, as cards come and go
 
 	# --- agent tiles (left) and the answer panel (right)
@@ -1150,6 +1184,7 @@ func _draw() -> void:
 	var left := Rect2(24, top, W * 0.5 - 36, H - top - 46)
 	var right := Rect2(W * 0.5, top, W * 0.5 - 24, H - top - 46)
 	_rbox(right, C_PANEL, 16, C_EDGE, 1)
+	answer_rect = right
 	var sj := _job(selected)
 	var rj := _job(rd_job)
 	if sj.is_empty() and not rj.is_empty():
