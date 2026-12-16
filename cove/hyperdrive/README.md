@@ -75,8 +75,17 @@ shifts up a gear, to 141 and then 159 BPM, a whole tone higher each time.
 It comes back down slowly.
 
 Voice (⌘D) records your microphone with ffmpeg and transcribes it locally
-with a resident `whisper-server`. Mid-line, a phrase joins what you are
-typing. On an empty line it goes out as its own prompt.
+with a resident `whisper-server`. A phrase joins the line you are typing; it
+is never sent without Enter.
+
+At home, ⌘D instead listens through a voice-training helper (`Voice.gd`
+talks to it on 127.0.0.1:47321) that measures pitch and resonance against
+targets. It is passive: there is no key to hold. Your voice is a ribbon in
+the background waves, its height your pitch against the target lines, while
+you talk. A phrase that passes goes into the line, a near miss goes in
+marked, and a miss waits for C-y. Passing takes are chopped into grains,
+snapped to the chord and played on the beat in the music (⌘⇧M turns that
+off). Without the helper, ⌘D is plain dictation.
 
 ## Reading answers without stopping
 
