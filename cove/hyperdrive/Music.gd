@@ -52,6 +52,14 @@ var gear_bar := -1          # last bar index seen, for bar-line gear changes
 var up_since := -1.0
 var down_since := -1.0
 var render_thread: Thread
+# your voice in the track: short grains of your passing takes, snapped to the
+# chord under them and placed on the 8th-note grid; a pass is answered by a
+# little phrase of them on the next bar
+var sampling := true
+var samples: Array = []      # {wav: AudioStreamWAV, f0, len}
+var grains: Array[AudioStreamPlayer] = []
+var last_8th := -1
+var answer_until := 0.0
 var script_dir := ""
 
 
@@ -135,6 +143,11 @@ func _load() -> void:
 		p.bus = "Music"
 		add_child(p)
 		pool.append(p)
+	for i in 6:
+		var g := AudioStreamPlayer.new()
+		g.bus = "Music"
+		add_child(g)
+		grains.append(g)
 	ready_ok = true
 	if enabled:
 		_start()
@@ -222,6 +235,50 @@ func drop() -> void:
 	hold_until = last_key + bar * 8.0
 
 
+func add_sample(path: String, hz: float, passed: bool) -> void:
+	if path == "" or not FileAccess.file_exists(path) or hz <= 0.0:
+		return
+	var w := AudioStreamWAV.load_from_file(path)
+	if w == null:
+		return
+	var n := w.data.size() / 2.0 / (2.0 if w.stereo else 1.0)
+	samples.append({"wav": w, "f0": hz, "len": n / w.mix_rate})
+	if samples.size() > 6:
+		samples.pop_front()
+	if passed:
+		answer_until = _now() + BAR / _speed() * 2.0  # the next bar answers you
+
+
+func _grain(bar: int) -> void:
+	var s: Dictionary = samples[randi() % samples.size()]
+	if float(s.len) < 0.5:
+		return
+	# snap the take's pitch to a chord tone near your voice (an octave under the plucks)
+	var tones: Array = CHORD_TONES[bar % 4]
+	var best := 0.0
+	for m in tones:
+		var hz := 440.0 * pow(2.0, (float(m) - 12.0 - 69.0) / 12.0)
+		if best == 0.0 or absf(log(hz / float(s.f0))) < absf(log(best / float(s.f0))):
+			best = hz
+	var g: AudioStreamPlayer = null
+	for p in grains:
+		if not p.playing:
+			g = p
+			break
+	if g == null:
+		return
+	var dur := BEAT / 2.0 / _speed() * 0.9
+	g.stream = s.wav
+	g.pitch_scale = clamp(best / float(s.f0), 0.5, 2.0) * _speed()
+	g.volume_db = -50.0
+	g.play(randf_range(0.1, max(0.1, float(s.len) - dur * 2.0 - 0.1)))
+	var tw := create_tween()  # 10 ms in, hold, 40 ms out: no clicks
+	tw.tween_property(g, "volume_db", -15.0, 0.01)
+	tw.tween_interval(dur)
+	tw.tween_property(g, "volume_db", -60.0, 0.04)
+	tw.tween_callback(g.stop)
+
+
 func touch() -> void:
 	last_key = _now()  # voice counts as activity too
 
@@ -258,6 +315,15 @@ func update(energy: float, keys_per_s: int) -> void:
 			pending_plucks.erase(pp)
 	var c := _clock()
 	_gears(energy, now, fposmod(c + AudioServer.get_output_latency() * _speed(), LOOP))
+	if sampling and not samples.is_empty():
+		var e8 := int(c / (BEAT / 2.0))
+		if e8 != last_8th:
+			last_8th = e8
+			var p: float = clamp((energy - 6.0) / 60.0, 0.04, 0.3)
+			if now < answer_until:
+				p = 0.75
+			if randf() < p:
+				_grain(int(c / BAR))
 	# which layers: energy with hysteresis, floored by a send's force, held by the afterglow
 	var e := energy
 	if now < force_until:

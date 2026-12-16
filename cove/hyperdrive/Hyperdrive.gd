@@ -44,6 +44,10 @@ var key_t := 0.0               # when the last character landed (it pops in)
 var input := ""
 var cur := 0                   # caret index into input
 var kill_ring := ""
+var line_gen := 0             # bumps each time a line is sent or cleared
+var voice_want := false       # ⌘D: at home through the voice-training helper, away by dictation
+var voice_home: Node          # Voice.gd
+var sampling := true          # ⌘⇧M: your passing takes as grains in the music
 var images: Array[String] = []  # pasted images waiting to go with the next line
 var times: Array[float] = []
 var streak := 0
@@ -130,6 +134,14 @@ func _ready() -> void:
 		music = ms.new()
 		add_child(music)
 		music.setup(DIR + "/music", ProjectSettings.globalize_path("res://"), music_on)
+	var vs = load("res://Voice.gd")
+	if vs is GDScript and vs.can_instantiate():
+		voice_home = vs.new()
+		add_child(voice_home)
+		voice_home.setup(DIR, func(): return line_gen)
+		voice_home.phrase.connect(_home_phrase)
+	if music:
+		music.sampling = sampling
 	var limg := Image.load_from_file(ProjectSettings.globalize_path("res://mark.png"))
 	if limg:
 		logo_tex = ImageTexture.create_from_image(limg)
@@ -482,16 +494,23 @@ func _unhandled_input(e: InputEvent) -> void:
 				KEY_S: _shot()
 				KEY_J: _next_new()
 				KEY_SLASH: help_on = not help_on
+				KEY_M when e.shift_pressed:
+					sampling = not sampling
+					if music:
+						music.sampling = sampling
+					_pop("♪ your voice in the track" if sampling else "♪ no voice samples", 40)
 				KEY_M:
 					music_on = not music_on
 					if music:
 						music.set_enabled(music_on)
 					_pop("♪ MUSIC ON · faster as you go" if music_on else "♪ off", 44)
 				KEY_D:
-					var on := not bool(voice.get("on", false))
-					_send({"kind": "voice", "on": on})
-					voice["on"] = on
-					_pop("LISTENING" if on else "mic off", 44)
+					voice_want = not voice_want
+					if voice_home:
+						voice_home.want = voice_want
+					_sync_voice()
+					var at_home: bool = voice_home != null and voice_home.active()
+					_pop(("LISTENING · voice training" if at_home else "LISTENING") if voice_want else "mic off", 44)
 				KEY_Z:
 					_send({"kind": "undo"})
 					_pop("↶ UNDO", 48)
@@ -591,6 +610,7 @@ func _set_input(t: String) -> void:
 	cur = t.length()
 	if t == "":
 		line_locked = false
+		line_gen += 1
 
 
 func _word_left(i: int) -> int:
@@ -761,6 +781,7 @@ func _process(dt: float) -> void:
 		poll_t = 0.0
 		_poll()
 		_ensure_daemon()
+		_sync_voice()
 	save_t += dt
 	if save_t > 1.0:
 		save_t = 0.0
@@ -990,6 +1011,7 @@ func _draw() -> void:
 			pts.append(Vector2(xx, H * (0.3 + k * 0.22) + sin(xx * 0.006 * (k + 1) + t * (1.5 + k + r * 0.15)) * amp
 				+ sin(xx * 0.021 + t * 3.1 * (k + 1)) * amp * 0.3))
 		draw_polyline(pts, Color.from_hsv(fmod(hue + k * 0.15, 1.0), 0.7, 1.0, 0.07 + min(r, 30) * 0.006), 2.0 + min(r, 30) * 0.25, true)
+	_draw_voice_ribbon(W, H, t)
 	if flash > 0.0:
 		_rbox(Rect2(Vector2.ZERO, vs), Color.from_hsv(hue, 0.6, 1.0, flash * 0.2), 18)
 	if r >= 6:  # warp: the frame itself pulses
@@ -1025,6 +1047,11 @@ func _draw() -> void:
 	elif music_on:
 		mtxt = "♪ %d bpm" % (music.bpm() if music else 126)
 	px += _pill(Vector2(px, 25), mtxt, Color(0.55, 0.9, 0.8), 15, music_on) + 10
+	if voice_home and voice_home.listening():
+		var hc := Color(1.0, 0.75, 0.4).lerp(Color.WHITE, 0.2 + 0.2 * sin(t * 4.0))
+		px += _pill(Vector2(px, 25), "● voice training · %d/%d Hz" % [int(voice_home.targets.pass_f0), int(voice_home.targets.target_f0)], hc, 15, true) + 10
+	elif voice_want and voice_home and voice_home.active():
+		px += _pill(Vector2(px, 25), "○ voice: starting helper…", Color(1.0, 0.75, 0.4), 15) + 10
 	if voice.get("on", false):
 		var vc := Color(1.0, 0.36, 0.62).lerp(Color.WHITE, 0.3 + 0.3 * sin(t * 6.0))
 		px += _pill(Vector2(px, 25), "● listening · " + _clip(str(voice.get("mic", "")), 18), vc, 15, true) + 10
@@ -1315,6 +1342,46 @@ func _draw_picker(W: float, H: float) -> void:
 		y += 40
 
 
+func _sync_voice() -> void:
+	# at home the voice-training helper listens; elsewhere the daemon's dictation
+	var away: bool = voice_want and not (voice_home != null and voice_home.active())
+	if away != bool(voice.get("on", false)):
+		_send({"kind": "voice", "on": away})
+		voice["on"] = away
+
+
+func _home_phrase(r: Dictionary) -> void:
+	# A judged phrase from the helper. It only ever goes into the line it was
+	# spoken over (never sent: ⏎ is yours); if that line has gone, it waits in
+	# the kill ring for C-y.
+	var text := str(r.text)
+	if music and (bool(r.pass) or bool(r.near)):
+		music.add_sample(str(r.wav), float(r.f0), bool(r.pass))
+	if music:
+		music.touch()
+	var why := ""
+	var rs: Array = r.get("reasons", [])
+	if not rs.is_empty():
+		why = str(rs[0])
+	if int(r.gen) != line_gen and int(r.gen) >= 0:
+		kill_ring = text
+		_pop("voice held · C-y puts it in", 34)
+		return
+	if bool(r.pass) or bool(r.near):
+		if not line_locked:
+			line_locked = true
+			line_target = _target_now()
+		_set_input((input.strip_edges() + " " + text).strip_edges())
+		if bool(r.pass):
+			_pop("✓ %d Hz" % int(r.f0), 40)
+			energy = min(energy + 3.0, 45.0)
+		else:
+			_pop("~ %d Hz · %s" % [int(r.f0), why], 34)
+	else:
+		kill_ring = text
+		_pop("✗ %s · C-y puts it in anyway" % (why if why != "" else "%d Hz" % int(r.f0)), 34)
+
+
 func _voice_phrase(text: String) -> void:
 	if music:
 		music.touch()
@@ -1325,11 +1392,11 @@ func _voice_phrase(text: String) -> void:
 		line_locked = true
 		_pop("+ voice", 40)
 	else:
-		var to := _target_now()
-		_send({"kind": "intent", "text": text, "images": [], "target": to if to != "" else null, "home": home if home != "" else null})
-		_pop("voice → " + ("new" if to == "" else _clip(str(_job(to).get("title", "?")), 16)), 44)
+		line_locked = true
+		line_target = _target_now()
+		_set_input(text)
+		_pop("voice → the line (⏎ sends)", 40)
 		energy = min(energy + 4.0, 45.0)
-		_burst()
 
 
 func _autorun(build: bool) -> void:
@@ -1379,7 +1446,7 @@ const WIN_FILE := DIR + "/window.json"
 func _save_window(force: bool) -> void:
 	var w := get_window()
 	var d := {"screen": w.current_screen, "pos": [w.position.x, w.position.y], "size": [w.size.x, w.size.y],
-		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on}
+		"full": w.mode == Window.MODE_FULLSCREEN, "top": w.always_on_top, "input": input, "selected": selected, "home": home, "music": music_on, "sampling": sampling}
 	var js := JSON.stringify(d)
 	if js == win_saved and not force:
 		return
@@ -1405,12 +1472,13 @@ func _restore_window() -> bool:
 	selected = str(d.get("selected", ""))
 	home = str(d.get("home", ""))
 	music_on = bool(d.get("music", false))
+	sampling = bool(d.get("sampling", true))
 	if bool(d.get("full", false)):
 		w.mode = Window.MODE_FULLSCREEN
 	return true
 
 
-const SCRIPTS := ["Hyperdrive.gd", "Music.gd"]
+const SCRIPTS := ["Hyperdrive.gd", "Music.gd", "Voice.gd"]
 
 
 func _scripts_mtime() -> int:
@@ -1533,7 +1601,9 @@ func _draw_help(W: float, H: float) -> void:
 		["⌘⌫", "dismiss the selected bubble (stops its agent)"],
 		["C-.  C-,", "reader: pause / back a paragraph (answers step through on their own; they wait while you type)"],
 		["C-l  C-r  C-= C--", "reader: newest unread · replay what you missed · faster / slower"],
+		["⌘⇧M", "your voice in the music on/off: grains of your passing takes, in key, on the beat"],
 		["⌘M", "music on/off: layers build as you type faster, keys play notes (one per 16th), sends drop, keep it up and it shifts up a gear"],
+		["⌘D (home)", "voice training: always listening, no key to hold; a phrase that passes goes in the line, a near miss goes in marked, a miss waits for C-y. ⏎ still sends"],
 		["⌘D", "voice on/off: talk while you type; a pause ends a phrase, which joins your line or goes out as a prompt"],
 		["⌘Z", "take back the last card you ran (within 30 s); the card comes back"],
 		["⌘↑ ⌘↓", "scroll the answer"],
@@ -1827,3 +1897,44 @@ func _hl_prose(t: String) -> String:
 	t = _re_hl_warn.sub(t, "[color=#ffcc66]$1[/color]", true)
 	t = _re_hl_q.sub(t, "[color=#ffcc66]▌[/color]$1", true)
 	return t
+
+
+func _draw_voice_ribbon(W: float, H: float, t: float) -> void:
+	# Your voice while you talk: height is pitch against your targets (lines at
+	# pass and target), warmth is resonance, thickness is loudness. Inside the
+	# pass band it only glows; below it, it sags. It fades as your pass rate
+	# climbs (feedback you always see builds dependence); the after-take bloom stays.
+	if voice_home == null or (voice_home.alpha < 0.02 and voice_home.flash <= 0.0):
+		return
+	var tg := float(voice_home.targets.target_f0)
+	var ps := float(voice_home.targets.pass_f0)
+	var base := H * 0.72
+	var px_st := H * 0.035  # pixels per semitone
+	var fade: float = 1.0 - 0.7 * clamp((voice_home.pass_rate - 0.5) / 0.4, 0.0, 1.0)
+	var a: float = voice_home.alpha * fade
+	var y_pass := base - 12.0 * log(ps / tg) / log(2.0) * px_st
+	draw_line(Vector2(0, base), Vector2(W, base), Color(1.0, 0.8, 0.45, 0.25 * a), 1.0)
+	draw_line(Vector2(0, y_pass), Vector2(W, y_pass), Color(1.0, 1.0, 1.0, 0.18 * a), 1.0)
+	draw_string(mono, Vector2(10, base - 6), "%d Hz" % int(tg), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1, 0.8, 0.45, 0.5 * a))
+	draw_string(mono, Vector2(10, y_pass + 16), "%d" % int(ps), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(1, 1, 1, 0.4 * a))
+	var f0: float = voice_home.f0
+	if f0 > 0.0:
+		var e: float = clamp(12.0 * log(f0 / tg) / log(2.0), -6.0, 3.0)
+		var y := base - e * px_st
+		var ok := f0 >= ps
+		var warm: float = clamp((voice_home.df - float(voice_home.targets.pass_df) + 80.0) / 120.0, 0.0, 1.0) if voice_home.df > 0.0 else 0.5
+		var col := Color(0.45, 0.7, 1.0).lerp(Color(1.0, 0.55, 0.75), warm)
+		var amp: float = 6.0 + clamp(20.0 * log(max(voice_home.rms, 0.0005) / 0.0005) / log(10.0), 0.0, 60.0) * 0.5
+		var pts := PackedVector2Array()
+		for xi in 61:
+			var xx: float = W * xi / 60.0
+			pts.append(Vector2(xx, y + sin(xx * 0.012 + t * 5.0) * amp * (1.0 if ok else 0.6) + (0.0 if ok else sin(xx * 0.004) * 8.0)))
+		if ok:  # in the band: a calm glow under it
+			draw_polyline(pts, Color(col.r, col.g, col.b, 0.12 * a), 18.0, true)
+		draw_polyline(pts, Color(col.r, col.g, col.b, 0.75 * a), 3.0, true)
+	if voice_home.flash > 0.0:  # after a take: bloom on a pass, dim with the number on a miss
+		var k: float = voice_home.flash / 1.5
+		var c := Color(0.5, 1.0, 0.6) if voice_home.flash_pass else Color(1.0, 0.6, 0.4)
+		draw_string(fbold, Vector2(W * 0.5 - 120, base - 30), voice_home.flash_text, HORIZONTAL_ALIGNMENT_CENTER, 240, 28, Color(c.r, c.g, c.b, k))
+		if voice_home.flash_pass:
+			draw_rect(Rect2(0, base - 60 * k, W, 120 * k), Color(c.r, c.g, c.b, 0.05 * k))
